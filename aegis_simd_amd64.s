@@ -1,0 +1,5283 @@
+// 本文件实现 amd64 上的 AES-NI 硬件加速路径：AEGIS-128L 与 AEGIS-256 的
+// 一次性加解密以及 CPU 特性检测，状态全程留在 XMM 寄存器里，
+// 不足一块的尾巴借助栈上缓冲补零处理。
+
+//go:build gc && !purego
+
+#include "textflag.h"
+
+DATA C0<>+0(SB)/8, $0x0d08050302010100
+DATA C0<>+8(SB)/8, $0x6279e99059372215
+GLOBL C0<>(SB), RODATA|NOPTR, $16
+
+DATA C1<>+0(SB)/8, $0xf12fc26d55183ddb
+DATA C1<>+8(SB)/8, $0xdd28b57342311120
+GLOBL C1<>(SB), RODATA|NOPTR, $16
+
+// seal128LAsm 一次性加密 AEGIS-128L：密文写 out，16 字节标签写 tag。
+// 状态全程留在 XMM 寄存器里，不足一块的尾巴借栈上缓冲补零。
+// func seal128LAsm(key *[16]byte, nonce *[16]byte, out []byte, plaintext []byte, additionalData []byte, tag []byte)
+// 需要 CPU 支持: AES、SSE2、SSE4.1
+TEXT ·seal128LAsm(SB), NOSPLIT, $32-112
+	MOVQ  out_base+16(FP), AX
+	MOVQ  key+0(FP), CX
+	MOVQ  nonce+8(FP), DX
+	MOVOU (CX), X8
+	MOVOU (DX), X9
+
+	// S0 = key ^ nonce
+	MOVOU X8, X0
+	PXOR  X9, X0
+
+	// S1 = C1
+	MOVOU C1<>+0(SB), X1
+
+	// S2 = C0
+	MOVOU C0<>+0(SB), X2
+
+	// S3 = C1
+	MOVOU C1<>+0(SB), X3
+
+	// S4 = key ^ nonce
+	MOVOU X0, X4
+
+	// S5 = key ^ C0
+	MOVOU (CX), X5
+	PXOR  C0<>+0(SB), X5
+
+	// S6 = key ^ C1
+	MOVOU (CX), X6
+	PXOR  C1<>+0(SB), X6
+
+	// S7 = key ^ C0
+	MOVOU X5, X7
+
+	// Repeat(10, Update(nonce, key))
+	MOVOU X7, X10
+
+	// S[7] = AESRound(S[6], S[7])
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	// S[6] = AESRound(S[5], S[6])
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	// S[0] ^= M0
+	PXOR X9, X0
+
+	// S[4] ^= M1
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR X8, X4
+	MOVQ additionalData_base+64(FP), DX
+
+	// ctr := len(additionalData) / 32
+	// if ctr == 0 { goto authPartial }
+	MOVQ additionalData_len+72(FP), CX
+	SHRQ $0x05, CX
+	JZ   authPartial
+
+authFull:
+	MOVOU (DX), X8
+	MOVOU 16(DX), X9
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+	// additionalData = additionalData[32:]
+	// ctr--
+	// if ctr != 0 { goto authFull }
+	ADDQ $0x20, DX
+	SUBQ $0x01, CX
+	JNZ  authFull
+
+authPartial:
+	// adRemain := len(additionalData) % 32
+	// if adRemain == 0 { goto encrypt }
+	MOVQ  additionalData_len+72(FP), CX
+	ANDQ  $0x1f, CX
+	JZ    encrypt
+	PXOR  X8, X8
+	MOVOU X8, (SP)
+	MOVOU X8, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0443
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0443
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0443
+	JBE   move_4__9acb0443
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0443
+	JBE   move_8__9acb0443
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0443
+
+	// 剩 17~32 字节时走这里
+	MOVOU (DX), X8
+	MOVOU -16(DX)(CX*1), X9
+	MOVOU X8, (SP)
+	MOVOU X9, -16(SP)(CX*1)
+	JMP   move_0__9acb0443
+
+move_9through16__9acb0443:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb0443
+
+move_8__9acb0443:
+	MOVQ (DX), CX
+	MOVQ CX, (SP)
+	JMP  move_0__9acb0443
+
+move_5through7__9acb0443:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb0443
+
+move_4__9acb0443:
+	MOVL (DX), CX
+	MOVL CX, (SP)
+	JMP  move_0__9acb0443
+
+move_3__9acb0443:
+	MOVW (DX), CX
+	MOVB 2(DX), DL
+	MOVW CX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb0443
+
+move_1or2__9acb0443:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb0443:
+	MOVOU (SP), X8
+	MOVOU 16(SP), X9
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+encrypt:
+	MOVQ plaintext_base+40(FP), DX
+
+	// ctr := len(plaintext) / 32
+	// if ctr == 0 { goto encryptPartial }
+	MOVQ plaintext_len+48(FP), CX
+	SHRQ $0x05, CX
+	JZ   encryptPartial
+
+encryptFull:
+	// z0 = S6 ^ S1 ^ (S2 & S3)
+	MOVOU X3, X8
+	PAND  X2, X8
+	PXOR  X1, X8
+	PXOR  X6, X8
+
+	// z1 = S2 ^ S5 ^ (S6 & S7)
+	MOVOU X7, X9
+	PAND  X6, X9
+	PXOR  X5, X9
+	PXOR  X2, X9
+	MOVOU (DX), X10
+	MOVOU 16(DX), X11
+
+	// outN = tN ^ zN
+	PXOR X10, X8
+	PXOR X11, X9
+
+	// Update(t0, t1)
+	MOVOU X7, X12
+
+	MOVOU  X6, X13
+	AESENC X7, X13
+	MOVOU  X13, X7
+
+	MOVOU  X5, X13
+	AESENC X6, X13
+	MOVOU  X13, X6
+
+	MOVOU  X4, X13
+	AESENC X5, X13
+	MOVOU  X13, X5
+
+	MOVOU  X3, X13
+	AESENC X4, X13
+	MOVOU  X13, X4
+
+	MOVOU  X2, X13
+	AESENC X3, X13
+	MOVOU  X13, X3
+
+	MOVOU  X1, X13
+	AESENC X2, X13
+	MOVOU  X13, X2
+
+	MOVOU  X0, X13
+	AESENC X1, X13
+	MOVOU  X13, X1
+
+	AESENC X0, X12
+	MOVOU  X12, X0
+
+	PXOR X10, X0
+
+	PXOR X11, X4
+
+	// ci = out0 || out1
+	MOVOU X8, (AX)
+	MOVOU X9, 16(AX)
+
+	// ciphertext = ciphertext[32:]
+	// plaintext = plaintext[32:]
+	// ctr--
+	// if ctr != 0 { goto encryptFull }
+	ADDQ $0x20, AX
+	ADDQ $0x20, DX
+	SUBQ $0x01, CX
+	JNZ  encryptFull
+
+encryptPartial:
+	// ptRemain := len(plaintext) % 32
+	// if ptRemain == 0 { goto finalize }
+	MOVQ plaintext_len+48(FP), CX
+	ANDQ $0x1f, CX
+	JZ   finalize
+
+	// z0 = S6 ^ S1 ^ (S2 & S3)
+	MOVOU X3, X8
+	PAND  X2, X8
+	PXOR  X1, X8
+	PXOR  X6, X8
+
+	// z1 = S2 ^ S5 ^ (S6 & S7)
+	MOVOU X7, X9
+	PAND  X6, X9
+	PXOR  X5, X9
+	PXOR  X2, X9
+
+	// 先把栈上 32 字节清零，再把不足一块的明文拷进去，
+	// 之后从栈上读回补零后的 t0、t1。
+	PXOR  X10, X10
+	MOVOU X10, (SP)
+	MOVOU X10, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0444
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0444
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0444
+	JBE   move_4__9acb0444
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0444
+	JBE   move_8__9acb0444
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0444
+
+	// 剩 17~32 字节时走这里
+	MOVOU (DX), X10
+	MOVOU -16(DX)(CX*1), X11
+	MOVOU X10, (SP)
+	MOVOU X11, -16(SP)(CX*1)
+	JMP   move_0__9acb0444
+
+move_9through16__9acb0444:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb0444
+
+move_8__9acb0444:
+	MOVQ (DX), DX
+	MOVQ DX, (SP)
+	JMP  move_0__9acb0444
+
+move_5through7__9acb0444:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb0444
+
+move_4__9acb0444:
+	MOVL (DX), DX
+	MOVL DX, (SP)
+	JMP  move_0__9acb0444
+
+move_3__9acb0444:
+	MOVW (DX), BX
+	MOVB 2(DX), DL
+	MOVW BX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb0444
+
+move_1or2__9acb0444:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb0444:
+	MOVOU (SP), X10
+	MOVOU 16(SP), X11
+
+	// outN = tN ^ zN
+	PXOR X10, X8
+	PXOR X11, X9
+
+	// Update(t0, t1)
+	MOVOU X7, X12
+
+	MOVOU  X6, X13
+	AESENC X7, X13
+	MOVOU  X13, X7
+
+	MOVOU  X5, X13
+	AESENC X6, X13
+	MOVOU  X13, X6
+
+	MOVOU  X4, X13
+	AESENC X5, X13
+	MOVOU  X13, X5
+
+	MOVOU  X3, X13
+	AESENC X4, X13
+	MOVOU  X13, X4
+
+	MOVOU  X2, X13
+	AESENC X3, X13
+	MOVOU  X13, X3
+
+	MOVOU  X1, X13
+	AESENC X2, X13
+	MOVOU  X13, X2
+
+	MOVOU  X0, X13
+	AESENC X1, X13
+	MOVOU  X13, X1
+
+	AESENC X0, X12
+	MOVOU  X12, X0
+
+	PXOR X10, X0
+
+	PXOR X11, X4
+
+	// ci = out0 || out1
+	MOVOU X8, (SP)
+	MOVOU X9, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0445
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0445
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0445
+	JBE   move_4__9acb0445
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0445
+	JBE   move_8__9acb0445
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0445
+
+	// 剩 17~32 字节时走这里
+	MOVOU (SP), X8
+	MOVOU -16(SP)(CX*1), X9
+	MOVOU X8, (AX)
+	MOVOU X9, -16(AX)(CX*1)
+	JMP   move_0__9acb0445
+
+move_9through16__9acb0445:
+	MOVQ (SP), DX
+	MOVQ -8(SP)(CX*1), BX
+	MOVQ DX, (AX)
+	MOVQ BX, -8(AX)(CX*1)
+	JMP  move_0__9acb0445
+
+move_8__9acb0445:
+	MOVQ (SP), DX
+	MOVQ DX, (AX)
+	JMP  move_0__9acb0445
+
+move_5through7__9acb0445:
+	MOVL (SP), DX
+	MOVL -4(SP)(CX*1), BX
+	MOVL DX, (AX)
+	MOVL BX, -4(AX)(CX*1)
+	JMP  move_0__9acb0445
+
+move_4__9acb0445:
+	MOVL (SP), DX
+	MOVL DX, (AX)
+	JMP  move_0__9acb0445
+
+move_3__9acb0445:
+	MOVW (SP), DX
+	MOVB 2(SP), BL
+	MOVW DX, (AX)
+	MOVB BL, 2(AX)
+	JMP  move_0__9acb0445
+
+move_1or2__9acb0445:
+	MOVB (SP), DL
+	MOVB -1(SP)(CX*1), BL
+	MOVB DL, (AX)
+	MOVB BL, -1(AX)(CX*1)
+
+move_0__9acb0445:
+	ADDQ CX, AX
+
+finalize:
+	MOVQ additionalData_len+72(FP), CX
+	MOVQ plaintext_len+48(FP), DX
+
+	// t = S2 ^ (LE64(ad_len) || LE64(msg_len))
+	SHLQ   $0x03, CX
+	SHLQ   $0x03, DX
+	MOVQ   CX, X8
+	PINSRQ $0x01, DX, X8
+	PXOR   X2, X8
+	MOVOU  X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X7
+	AESENC X6, X7
+	MOVOU  X7, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR X8, X4
+
+	// tag = S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5 ^ S6
+	MOVOU X0, X0
+	PXOR  X1, X0
+	PXOR  X2, X0
+	PXOR  X3, X0
+	PXOR  X4, X0
+	PXOR  X5, X0
+	PXOR  X6, X0
+
+	// 标签写到调用方给的 tag 切片，不跟在密文之后
+	MOVQ  tag_base+88(FP), AX
+	MOVOU X0, (AX)
+	PXOR  X0, X0
+	PXOR  X1, X1
+	PXOR  X2, X2
+	PXOR  X3, X3
+	PXOR  X4, X4
+	PXOR  X5, X5
+	PXOR  X6, X6
+	PXOR  X7, X7
+	RET
+
+// open128LAsm 一次性解密 AEGIS-128L，验证通过才把明文写进 out，ok 表示标签是否匹配
+// func open128LAsm(key *[16]byte, nonce *[16]byte, out []byte, ciphertext []byte, tag []byte, additionalData []byte) (ok bool)
+// 需要 CPU 支持: AES、SSE2、SSE4.1
+TEXT ·open128LAsm(SB), NOSPLIT, $32-113
+	MOVQ  out_base+16(FP), AX
+	MOVQ  key+0(FP), CX
+	MOVQ  nonce+8(FP), DX
+	MOVOU (CX), X8
+	MOVOU (DX), X9
+
+	// S0 = key ^ nonce
+	MOVOU X8, X0
+	PXOR  X9, X0
+
+	// S1 = C1
+	MOVOU C1<>+0(SB), X1
+
+	// S2 = C0
+	MOVOU C0<>+0(SB), X2
+
+	// S3 = C1
+	MOVOU C1<>+0(SB), X3
+
+	// S4 = key ^ nonce
+	MOVOU X0, X4
+
+	// S5 = key ^ C0
+	MOVOU (CX), X5
+	PXOR  C0<>+0(SB), X5
+
+	// S6 = key ^ C1
+	MOVOU (CX), X6
+	PXOR  C1<>+0(SB), X6
+
+	// S7 = key ^ C0
+	MOVOU X5, X7
+
+	// Repeat(10, Update(nonce, key))
+	MOVOU X7, X10
+
+	// S[7] = AESRound(S[6], S[7])
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	// S[6] = AESRound(S[5], S[6])
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	// S[0] ^= M0
+	PXOR X9, X0
+
+	// S[4] ^= M1
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X9, X0
+
+	PXOR X8, X4
+	MOVQ additionalData_base+88(FP), DX
+
+	// ctr := len(additionalData) / 32
+	// if ctr == 0 { goto authPartial }
+	MOVQ additionalData_len+96(FP), CX
+	SHRQ $0x05, CX
+	JZ   authPartial
+
+authFull:
+	MOVOU (DX), X8
+	MOVOU 16(DX), X9
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+	// additionalData = additionalData[32:]
+	// ctr--
+	// if ctr != 0 { goto authFull }
+	ADDQ $0x20, DX
+	SUBQ $0x01, CX
+	JNZ  authFull
+
+authPartial:
+	// adRemain := len(additionalData) % 32
+	// if adRemain == 0 { goto decrypt }
+	MOVQ  additionalData_len+96(FP), CX
+	ANDQ  $0x1f, CX
+	JZ    decrypt
+	PXOR  X8, X8
+	MOVOU X8, (SP)
+	MOVOU X8, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0446
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0446
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0446
+	JBE   move_4__9acb0446
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0446
+	JBE   move_8__9acb0446
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0446
+
+	// 剩 17~32 字节时走这里
+	MOVOU (DX), X8
+	MOVOU -16(DX)(CX*1), X9
+	MOVOU X8, (SP)
+	MOVOU X9, -16(SP)(CX*1)
+	JMP   move_0__9acb0446
+
+move_9through16__9acb0446:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb0446
+
+move_8__9acb0446:
+	MOVQ (DX), CX
+	MOVQ CX, (SP)
+	JMP  move_0__9acb0446
+
+move_5through7__9acb0446:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb0446
+
+move_4__9acb0446:
+	MOVL (DX), CX
+	MOVL CX, (SP)
+	JMP  move_0__9acb0446
+
+move_3__9acb0446:
+	MOVW (DX), CX
+	MOVB 2(DX), DL
+	MOVW CX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb0446
+
+move_1or2__9acb0446:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb0446:
+	MOVOU (SP), X8
+	MOVOU 16(SP), X9
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+decrypt:
+	MOVQ ciphertext_base+40(FP), DX
+
+	// ctr := len(ciphertext) / 32
+	// if ctr == 0 { goto decryptPartial }
+	MOVQ ciphertext_len+48(FP), CX
+	SHRQ $0x05, CX
+	JZ   decryptPartial
+
+decryptFull:
+	// z0 = S6 ^ S1 ^ (S2 & S3)
+	MOVOU X3, X8
+	PAND  X2, X8
+	PXOR  X1, X8
+	PXOR  X6, X8
+
+	// z1 = S2 ^ S5 ^ (S6 & S7)
+	MOVOU X7, X9
+	PAND  X6, X9
+	PXOR  X5, X9
+	PXOR  X2, X9
+	MOVOU (DX), X10
+	MOVOU 16(DX), X11
+
+	// outN = tN ^ zN
+	PXOR X10, X8
+	PXOR X11, X9
+
+	// Update(out0, out1)
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+	// xi = out0 || out1
+	MOVOU X8, (AX)
+	MOVOU X9, 16(AX)
+
+	// plaintext = plaintext[32]
+	// ciphertext = ciphertext[32:]
+	// ctr--
+	// if ctr != 0 { goto decryptFull }
+	ADDQ $0x20, AX
+	ADDQ $0x20, DX
+	SUBQ $0x01, CX
+	JNZ  decryptFull
+
+decryptPartial:
+	// ctRemain := len(ciphertext) % 32
+	// if ctRemain == 0 { goto finalize }
+	MOVQ ciphertext_len+48(FP), CX
+	ANDQ $0x1f, CX
+	JZ   finalize
+
+	// z0 = S6 ^ S1 ^ (S2 & S3)
+	MOVOU X3, X8
+	PAND  X2, X8
+	PXOR  X1, X8
+	PXOR  X6, X8
+
+	// z1 = S2 ^ S5 ^ (S6 & S7)
+	MOVOU X7, X9
+	PAND  X6, X9
+	PXOR  X5, X9
+	PXOR  X2, X9
+
+	// 先把栈上 32 字节清零，再把不足一块的密文拷进去，
+	// 之后从栈上读回补零后的 t0、t1。
+	PXOR  X10, X10
+	MOVOU X10, (SP)
+	MOVOU X10, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0447
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0447
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0447
+	JBE   move_4__9acb0447
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0447
+	JBE   move_8__9acb0447
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0447
+
+	// 剩 17~32 字节时走这里
+	MOVOU (DX), X10
+	MOVOU -16(DX)(CX*1), X11
+	MOVOU X10, (SP)
+	MOVOU X11, -16(SP)(CX*1)
+	JMP   move_0__9acb0447
+
+move_9through16__9acb0447:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb0447
+
+move_8__9acb0447:
+	MOVQ (DX), DX
+	MOVQ DX, (SP)
+	JMP  move_0__9acb0447
+
+move_5through7__9acb0447:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb0447
+
+move_4__9acb0447:
+	MOVL (DX), DX
+	MOVL DX, (SP)
+	JMP  move_0__9acb0447
+
+move_3__9acb0447:
+	MOVW (DX), BX
+	MOVB 2(DX), DL
+	MOVW BX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb0447
+
+move_1or2__9acb0447:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb0447:
+	MOVOU (SP), X10
+	MOVOU 16(SP), X11
+
+	// outN = tN ^ zN
+	PXOR X10, X8
+	PXOR X11, X9
+
+	// xn = Truncate(out0 || out1, |cn|)
+	MOVOU X8, (SP)
+	MOVOU X9, 16(SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb0448
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb0448
+	CMPQ  CX, $0x04
+	JB    move_3__9acb0448
+	JBE   move_4__9acb0448
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb0448
+	JBE   move_8__9acb0448
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb0448
+
+	// 剩 17~32 字节时走这里
+	MOVOU (SP), X8
+	MOVOU -16(SP)(CX*1), X9
+	MOVOU X8, (AX)
+	MOVOU X9, -16(AX)(CX*1)
+	JMP   move_0__9acb0448
+
+move_9through16__9acb0448:
+	MOVQ (SP), DX
+	MOVQ -8(SP)(CX*1), BX
+	MOVQ DX, (AX)
+	MOVQ BX, -8(AX)(CX*1)
+	JMP  move_0__9acb0448
+
+move_8__9acb0448:
+	MOVQ (SP), DX
+	MOVQ DX, (AX)
+	JMP  move_0__9acb0448
+
+move_5through7__9acb0448:
+	MOVL (SP), DX
+	MOVL -4(SP)(CX*1), BX
+	MOVL DX, (AX)
+	MOVL BX, -4(AX)(CX*1)
+	JMP  move_0__9acb0448
+
+move_4__9acb0448:
+	MOVL (SP), DX
+	MOVL DX, (AX)
+	JMP  move_0__9acb0448
+
+move_3__9acb0448:
+	MOVW (SP), DX
+	MOVB 2(SP), BL
+	MOVW DX, (AX)
+	MOVB BL, 2(AX)
+	JMP  move_0__9acb0448
+
+move_1or2__9acb0448:
+	MOVB (SP), DL
+	MOVB -1(SP)(CX*1), BL
+	MOVB DL, (AX)
+	MOVB BL, -1(AX)(CX*1)
+
+move_0__9acb0448:
+	// v0, v1 = Split(Pad(xn, 256), 128)
+	MOVOU (SP), X8
+	MOVOU 16(SP), X9
+
+	// Update(v0, v1)
+	MOVOU X7, X10
+
+	MOVOU  X6, X11
+	AESENC X7, X11
+	MOVOU  X11, X7
+
+	MOVOU  X5, X11
+	AESENC X6, X11
+	MOVOU  X11, X6
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X10
+	MOVOU  X10, X0
+
+	PXOR X8, X0
+
+	PXOR X9, X4
+
+	// 修 s0 和 s4：装载 (v0, v1) 前栈上 32-|cn| 那段没清过，
+	// 上面算出来的值混进了脏字节，这里按剩余长度逐段清回去。
+	// 其实也可以在装载前先清，但那样分支更多，这里更省事。
+	TESTQ CX, CX
+	JEQ   clear_0__9acb0449
+	CMPQ  CX, $0x02
+	JBE   clear_1or2__9acb0449
+	CMPQ  CX, $0x04
+	JB    clear_3__9acb0449
+	JBE   clear_4__9acb0449
+	CMPQ  CX, $0x08
+	JB    clear_5through7__9acb0449
+	JBE   clear_8__9acb0449
+	CMPQ  CX, $0x10
+	JBE   clear_9through16__9acb0449
+
+	// 剩 17~32 字节时走这里
+	PXOR  X8, X8
+	MOVOU X8, (SP)
+	MOVOU X8, -16(SP)(CX*1)
+	JMP   clear_0__9acb0449
+
+clear_9through16__9acb0449:
+	XORQ AX, AX
+	MOVQ AX, (SP)
+	MOVQ AX, -8(SP)(CX*1)
+	JMP  clear_0__9acb0449
+
+clear_8__9acb0449:
+	XORQ AX, AX
+	MOVQ AX, (SP)
+	JMP  clear_0__9acb0449
+
+clear_5through7__9acb0449:
+	XORL AX, AX
+	MOVL AX, (SP)
+	MOVL AX, -4(SP)(CX*1)
+	JMP  clear_0__9acb0449
+
+clear_4__9acb0449:
+	XORL AX, AX
+	MOVL AX, (SP)
+	JMP  clear_0__9acb0449
+
+clear_3__9acb0449:
+	XORW AX, AX
+	MOVW AX, (SP)
+	MOVB AL, 2(SP)
+	JMP  clear_0__9acb0449
+
+clear_1or2__9acb0449:
+	XORB AL, AL
+	MOVB AL, (SP)
+	MOVB AL, -1(SP)(CX*1)
+
+clear_0__9acb0449:
+	MOVOU (SP), X8
+	PXOR  X8, X0
+	MOVOU 16(SP), X8
+	PXOR  X8, X4
+
+finalize:
+	MOVQ additionalData_len+96(FP), AX
+	MOVQ ciphertext_len+48(FP), CX
+
+	// t = S2 ^ (LE64(ad_len) || LE64(msg_len))
+	SHLQ   $0x03, AX
+	SHLQ   $0x03, CX
+	MOVQ   AX, X8
+	PINSRQ $0x01, CX, X8
+	PXOR   X2, X8
+	MOVOU  X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X10
+	AESENC X6, X10
+	MOVOU  X10, X6
+
+	MOVOU  X4, X10
+	AESENC X5, X10
+	MOVOU  X10, X5
+
+	MOVOU  X3, X10
+	AESENC X4, X10
+	MOVOU  X10, X4
+
+	MOVOU  X2, X10
+	AESENC X3, X10
+	MOVOU  X10, X3
+
+	MOVOU  X1, X10
+	AESENC X2, X10
+	MOVOU  X10, X2
+
+	MOVOU  X0, X10
+	AESENC X1, X10
+	MOVOU  X10, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR  X8, X4
+	MOVOU X7, X9
+
+	MOVOU  X6, X10
+	AESENC X7, X10
+	MOVOU  X10, X7
+
+	MOVOU  X5, X7
+	AESENC X6, X7
+	MOVOU  X7, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR X8, X0
+
+	PXOR X8, X4
+
+	// tag = S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5 ^ S6
+	MOVOU X0, X0
+	PXOR  X1, X0
+	PXOR  X2, X0
+	PXOR  X3, X0
+	PXOR  X4, X0
+	PXOR  X5, X0
+	PXOR  X6, X0
+
+	// 常数时间比较标签，耗时与结果无关，防时序侧信道
+	MOVQ     tag_base+64(FP), AX
+	MOVOU    (AX), X1
+	PCMPEQB  X1, X0
+	PMOVMSKB X0, AX
+	CMPL     AX, $0x0000ffff
+	SETEQ    ok+112(FP)
+	PXOR     X0, X0
+	MOVOU    X0, (SP)
+	MOVOU    X0, 16(SP)
+	PXOR     X0, X0
+	PXOR     X1, X1
+	PXOR     X2, X2
+	PXOR     X3, X3
+	PXOR     X4, X4
+	PXOR     X5, X5
+	PXOR     X6, X6
+	PXOR     X7, X7
+	PXOR     X8, X8
+	PXOR     X9, X9
+	RET
+
+// seal256Asm 一次性加密 AEGIS-256：密文写 out，16 字节标签写 tag
+// func seal256Asm(key *[32]byte, nonce *[32]byte, out []byte, plaintext []byte, additionalData []byte, tag []byte)
+// 需要 CPU 支持: AES、SSE2、SSE4.1
+TEXT ·seal256Asm(SB), NOSPLIT, $16-112
+	MOVQ  out_base+16(FP), AX
+	MOVQ  key+0(FP), CX
+	MOVQ  nonce+8(FP), DX
+	MOVOU (CX), X6
+	MOVOU 16(CX), X7
+	MOVOU (DX), X8
+	MOVOU 16(DX), X9
+
+	// S0 = k0 ^ n0
+	MOVOU X6, X0
+	PXOR  X8, X0
+
+	// S1 = k1 ^ n1
+	MOVOU X7, X1
+	PXOR  X9, X1
+
+	// S2 = C1
+	MOVOU C1<>+0(SB), X2
+
+	// S3 = C0
+	MOVOU C0<>+0(SB), X3
+
+	// S4 = k0 ^ C0
+	MOVOU X6, X4
+	PXOR  C0<>+0(SB), X4
+
+	// S5 = k1 ^ C1
+	MOVOU X7, X5
+	PXOR  C1<>+0(SB), X5
+
+	// Repeat(4,
+	//  Update(k0)
+	//  Update(k1)
+	//  Update(k0 ^ n0)
+	//  Update(k1 ^ n1)
+	// )
+	MOVOU X6, X10
+	PXOR  X8, X10
+	MOVOU X7, X8
+	PXOR  X9, X8
+	MOVOU X5, X9
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	// S[0] ^= M
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR X8, X0
+	MOVQ additionalData_base+64(FP), DX
+
+	// ctr := len(additionalData) / 16
+	// if ctr == 0 { goto authPartial }
+	MOVQ additionalData_len+72(FP), CX
+	SHRQ $0x04, CX
+	JZ   authPartial
+
+authFull:
+	MOVOU (DX), X6
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// additionalData = additionalData[16:]
+	// ctr--
+	// if ctr != 0 { goto authFull }
+	ADDQ $0x10, DX
+	SUBQ $0x01, CX
+	JNZ  authFull
+
+authPartial:
+	// adRemain := len(additionalData) % 16
+	// if adRemain == 0 { goto encrypt }
+	MOVQ  additionalData_len+72(FP), CX
+	ANDQ  $0x0f, CX
+	JZ    encrypt
+	PXOR  X6, X6
+	MOVOU X6, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044a
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044a
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044a
+	JBE   move_4__9acb044a
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044a
+	JBE   move_8__9acb044a
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044a
+
+move_9through16__9acb044a:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb044a
+
+move_8__9acb044a:
+	MOVQ (DX), CX
+	MOVQ CX, (SP)
+	JMP  move_0__9acb044a
+
+move_5through7__9acb044a:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb044a
+
+move_4__9acb044a:
+	MOVL (DX), CX
+	MOVL CX, (SP)
+	JMP  move_0__9acb044a
+
+move_3__9acb044a:
+	MOVW (DX), CX
+	MOVB 2(DX), DL
+	MOVW CX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb044a
+
+move_1or2__9acb044a:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb044a:
+	MOVOU (SP), X6
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+encrypt:
+	MOVQ plaintext_base+40(FP), DX
+
+	// ctr := len(plaintext) / 16
+	// if ctr == 0 { goto encryptPartial }
+	MOVQ plaintext_len+48(FP), CX
+	SHRQ $0x04, CX
+	JZ   encryptPartial
+
+encryptFull:
+	// z = S1 ^ S4 ^ S5 ^ (S2 & S3)
+	MOVOU X3, X6
+	PAND  X2, X6
+	PXOR  X5, X6
+	PXOR  X4, X6
+	PXOR  X1, X6
+
+	// Update(xi)
+	MOVOU (DX), X7
+	MOVOU X5, X8
+
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	AESENC X0, X8
+	MOVOU  X8, X0
+
+	PXOR X7, X0
+
+	// ci = xi ^ z
+	PXOR  X7, X6
+	MOVOU X6, (AX)
+
+	// ciphertext = ciphertext[16:]
+	// plaintext = plaintext[16:]
+	// ctr--
+	// if ctr != 0 { goto encryptFull }
+	ADDQ $0x10, AX
+	ADDQ $0x10, DX
+	SUBQ $0x01, CX
+	JNZ  encryptFull
+
+encryptPartial:
+	// ptRemain := len(plaintext) % 16
+	// if ptRemain == 0 { goto finalize }
+	MOVQ plaintext_len+48(FP), CX
+	ANDQ $0x0f, CX
+	JZ   finalize
+
+	// z = S1 ^ S4 ^ S5 ^ (S2 & S3)
+	MOVOU X3, X6
+	PAND  X2, X6
+	PXOR  X5, X6
+	PXOR  X4, X6
+	PXOR  X1, X6
+
+	// 先把栈上 16 字节清零，再把不足一块的明文拷进去，
+	// 之后从栈上读回补零后的 xi。
+	PXOR  X7, X7
+	MOVOU X7, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044b
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044b
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044b
+	JBE   move_4__9acb044b
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044b
+	JBE   move_8__9acb044b
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044b
+
+move_9through16__9acb044b:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb044b
+
+move_8__9acb044b:
+	MOVQ (DX), DX
+	MOVQ DX, (SP)
+	JMP  move_0__9acb044b
+
+move_5through7__9acb044b:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb044b
+
+move_4__9acb044b:
+	MOVL (DX), DX
+	MOVL DX, (SP)
+	JMP  move_0__9acb044b
+
+move_3__9acb044b:
+	MOVW (DX), BX
+	MOVB 2(DX), DL
+	MOVW BX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb044b
+
+move_1or2__9acb044b:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb044b:
+	// Update(xi)
+	MOVOU (SP), X7
+	MOVOU X5, X8
+
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	AESENC X0, X8
+	MOVOU  X8, X0
+
+	PXOR X7, X0
+
+	// ci = xi ^ z
+	PXOR  X7, X6
+	MOVOU X6, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044c
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044c
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044c
+	JBE   move_4__9acb044c
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044c
+	JBE   move_8__9acb044c
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044c
+
+move_9through16__9acb044c:
+	MOVQ (SP), DX
+	MOVQ -8(SP)(CX*1), BX
+	MOVQ DX, (AX)
+	MOVQ BX, -8(AX)(CX*1)
+	JMP  move_0__9acb044c
+
+move_8__9acb044c:
+	MOVQ (SP), DX
+	MOVQ DX, (AX)
+	JMP  move_0__9acb044c
+
+move_5through7__9acb044c:
+	MOVL (SP), DX
+	MOVL -4(SP)(CX*1), BX
+	MOVL DX, (AX)
+	MOVL BX, -4(AX)(CX*1)
+	JMP  move_0__9acb044c
+
+move_4__9acb044c:
+	MOVL (SP), DX
+	MOVL DX, (AX)
+	JMP  move_0__9acb044c
+
+move_3__9acb044c:
+	MOVW (SP), DX
+	MOVB 2(SP), BL
+	MOVW DX, (AX)
+	MOVB BL, 2(AX)
+	JMP  move_0__9acb044c
+
+move_1or2__9acb044c:
+	MOVB (SP), DL
+	MOVB -1(SP)(CX*1), BL
+	MOVB DL, (AX)
+	MOVB BL, -1(AX)(CX*1)
+
+move_0__9acb044c:
+	ADDQ CX, AX
+
+finalize:
+	MOVQ additionalData_len+72(FP), CX
+	MOVQ plaintext_len+48(FP), DX
+
+	// t = S3 ^ (LE64(ad_len) || LE64(msg_len))
+	SHLQ   $0x03, CX
+	SHLQ   $0x03, DX
+	MOVQ   CX, X6
+	PINSRQ $0x01, DX, X6
+	PXOR   X3, X6
+	MOVOU  X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// tag = S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5
+	MOVOU X0, X0
+	PXOR  X1, X0
+	PXOR  X2, X0
+	PXOR  X3, X0
+	PXOR  X4, X0
+	PXOR  X5, X0
+
+	// 标签写到调用方给的 tag 切片，不跟在密文之后
+	MOVQ  tag_base+88(FP), AX
+	MOVOU X0, (AX)
+	PXOR  X0, X0
+	PXOR  X1, X1
+	PXOR  X2, X2
+	PXOR  X3, X3
+	PXOR  X4, X4
+	PXOR  X5, X5
+	RET
+
+// open256Asm 一次性解密 AEGIS-256，验证通过才把明文写进 out，ok 表示标签是否匹配
+// func open256Asm(key *[32]byte, nonce *[32]byte, out []byte, ciphertext []byte, tag []byte, additionalData []byte) (ok bool)
+// 需要 CPU 支持: AES、SSE2、SSE4.1
+TEXT ·open256Asm(SB), NOSPLIT, $16-113
+	MOVQ  out_base+16(FP), AX
+	MOVQ  key+0(FP), CX
+	MOVQ  nonce+8(FP), DX
+	MOVOU (CX), X6
+	MOVOU 16(CX), X7
+	MOVOU (DX), X8
+	MOVOU 16(DX), X9
+
+	// S0 = k0 ^ n0
+	MOVOU X6, X0
+	PXOR  X8, X0
+
+	// S1 = k1 ^ n1
+	MOVOU X7, X1
+	PXOR  X9, X1
+
+	// S2 = C1
+	MOVOU C1<>+0(SB), X2
+
+	// S3 = C0
+	MOVOU C0<>+0(SB), X3
+
+	// S4 = k0 ^ C0
+	MOVOU X6, X4
+	PXOR  C0<>+0(SB), X4
+
+	// S5 = k1 ^ C1
+	MOVOU X7, X5
+	PXOR  C1<>+0(SB), X5
+
+	// Repeat(4,
+	//  Update(k0)
+	//  Update(k1)
+	//  Update(k0 ^ n0)
+	//  Update(k1 ^ n1)
+	// )
+	MOVOU X6, X10
+	PXOR  X8, X10
+	MOVOU X7, X8
+	PXOR  X9, X8
+	MOVOU X5, X9
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	// S[0] ^= M
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X8, X0
+	MOVOU X5, X9
+
+	MOVOU  X4, X11
+	AESENC X5, X11
+	MOVOU  X11, X5
+
+	MOVOU  X3, X11
+	AESENC X4, X11
+	MOVOU  X11, X4
+
+	MOVOU  X2, X11
+	AESENC X3, X11
+	MOVOU  X11, X3
+
+	MOVOU  X1, X11
+	AESENC X2, X11
+	MOVOU  X11, X2
+
+	MOVOU  X0, X11
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	AESENC X0, X9
+	MOVOU  X9, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR  X7, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR  X10, X0
+	MOVOU X5, X6
+
+	MOVOU  X4, X7
+	AESENC X5, X7
+	MOVOU  X7, X5
+
+	MOVOU  X3, X7
+	AESENC X4, X7
+	MOVOU  X7, X4
+
+	MOVOU  X2, X7
+	AESENC X3, X7
+	MOVOU  X7, X3
+
+	MOVOU  X1, X7
+	AESENC X2, X7
+	MOVOU  X7, X2
+
+	MOVOU  X0, X7
+	AESENC X1, X7
+	MOVOU  X7, X1
+
+	AESENC X0, X6
+	MOVOU  X6, X0
+
+	PXOR X8, X0
+	MOVQ additionalData_base+88(FP), DX
+
+	// ctr := len(additionalData) / 16
+	// if ctr == 0 { goto authPartial }
+	MOVQ additionalData_len+96(FP), CX
+	SHRQ $0x04, CX
+	JZ   authPartial
+
+authFull:
+	MOVOU (DX), X6
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// additionalData = additionalData[16:]
+	// ctr--
+	// if ctr != 0 { goto authFull }
+	ADDQ $0x10, DX
+	SUBQ $0x01, CX
+	JNZ  authFull
+
+authPartial:
+	// adRemain := len(additionalData) % 16
+	// if adRemain == 0 { goto decrypt }
+	MOVQ  additionalData_len+96(FP), CX
+	ANDQ  $0x0f, CX
+	JZ    decrypt
+	PXOR  X6, X6
+	MOVOU X6, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044d
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044d
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044d
+	JBE   move_4__9acb044d
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044d
+	JBE   move_8__9acb044d
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044d
+
+move_9through16__9acb044d:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb044d
+
+move_8__9acb044d:
+	MOVQ (DX), CX
+	MOVQ CX, (SP)
+	JMP  move_0__9acb044d
+
+move_5through7__9acb044d:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb044d
+
+move_4__9acb044d:
+	MOVL (DX), CX
+	MOVL CX, (SP)
+	JMP  move_0__9acb044d
+
+move_3__9acb044d:
+	MOVW (DX), CX
+	MOVB 2(DX), DL
+	MOVW CX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb044d
+
+move_1or2__9acb044d:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb044d:
+	MOVOU (SP), X6
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+decrypt:
+	MOVQ ciphertext_base+40(FP), DX
+
+	// ctr := len(ciphertext) / 16
+	// if ctr == 0 { goto decryptPartial }
+	MOVQ ciphertext_len+48(FP), CX
+	SHRQ $0x04, CX
+	JZ   decryptPartial
+
+decryptFull:
+	// z = S1 ^ S4 ^ S5 ^ (S2 & S3)
+	MOVOU X3, X6
+	PAND  X2, X6
+	PXOR  X5, X6
+	PXOR  X4, X6
+	PXOR  X1, X6
+
+	// xi = ci ^ z
+	MOVOU (DX), X7
+	PXOR  X7, X6
+	MOVOU X6, (AX)
+
+	// Update(xi)
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// plaintext = plaintext[16:]
+	// ciphertext = ciphertext[16:]
+	// ctr--
+	// if ctr != 0 { goto decryptFull }
+	ADDQ $0x10, AX
+	ADDQ $0x10, DX
+	SUBQ $0x01, CX
+	JNZ  decryptFull
+
+decryptPartial:
+	// ctRemain := len(ciphertext) % 16
+	// if ctRemain == 0 { goto finalize }
+	MOVQ ciphertext_len+48(FP), CX
+	ANDQ $0x0f, CX
+	JZ   finalize
+
+	// z = S1 ^ S4 ^ S5 ^ (S2 & S3)
+	MOVOU X3, X6
+	PAND  X2, X6
+	PXOR  X5, X6
+	PXOR  X4, X6
+	PXOR  X1, X6
+
+	// 先把栈上 16 字节清零，再把不足一块的密文拷进去，
+	// 之后从栈上读回补零后的 t0、t1。
+	PXOR  X7, X7
+	MOVOU X7, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044e
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044e
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044e
+	JBE   move_4__9acb044e
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044e
+	JBE   move_8__9acb044e
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044e
+
+move_9through16__9acb044e:
+	MOVQ (DX), BX
+	MOVQ -8(DX)(CX*1), DX
+	MOVQ BX, (SP)
+	MOVQ DX, -8(SP)(CX*1)
+	JMP  move_0__9acb044e
+
+move_8__9acb044e:
+	MOVQ (DX), DX
+	MOVQ DX, (SP)
+	JMP  move_0__9acb044e
+
+move_5through7__9acb044e:
+	MOVL (DX), BX
+	MOVL -4(DX)(CX*1), DX
+	MOVL BX, (SP)
+	MOVL DX, -4(SP)(CX*1)
+	JMP  move_0__9acb044e
+
+move_4__9acb044e:
+	MOVL (DX), DX
+	MOVL DX, (SP)
+	JMP  move_0__9acb044e
+
+move_3__9acb044e:
+	MOVW (DX), BX
+	MOVB 2(DX), DL
+	MOVW BX, (SP)
+	MOVB DL, 2(SP)
+	JMP  move_0__9acb044e
+
+move_1or2__9acb044e:
+	MOVB (DX), BL
+	MOVB -1(DX)(CX*1), DL
+	MOVB BL, (SP)
+	MOVB DL, -1(SP)(CX*1)
+
+move_0__9acb044e:
+	MOVOU (SP), X7
+
+	// outN = tN ^ zN
+	PXOR X7, X6
+
+	// xn = Truncate(out, |cn|)
+	MOVOU X6, (SP)
+	TESTQ CX, CX
+	JEQ   move_0__9acb044f
+	CMPQ  CX, $0x02
+	JBE   move_1or2__9acb044f
+	CMPQ  CX, $0x04
+	JB    move_3__9acb044f
+	JBE   move_4__9acb044f
+	CMPQ  CX, $0x08
+	JB    move_5through7__9acb044f
+	JBE   move_8__9acb044f
+	CMPQ  CX, $0x10
+	JBE   move_9through16__9acb044f
+
+move_9through16__9acb044f:
+	MOVQ (SP), DX
+	MOVQ -8(SP)(CX*1), BX
+	MOVQ DX, (AX)
+	MOVQ BX, -8(AX)(CX*1)
+	JMP  move_0__9acb044f
+
+move_8__9acb044f:
+	MOVQ (SP), DX
+	MOVQ DX, (AX)
+	JMP  move_0__9acb044f
+
+move_5through7__9acb044f:
+	MOVL (SP), DX
+	MOVL -4(SP)(CX*1), BX
+	MOVL DX, (AX)
+	MOVL BX, -4(AX)(CX*1)
+	JMP  move_0__9acb044f
+
+move_4__9acb044f:
+	MOVL (SP), DX
+	MOVL DX, (AX)
+	JMP  move_0__9acb044f
+
+move_3__9acb044f:
+	MOVW (SP), DX
+	MOVB 2(SP), BL
+	MOVW DX, (AX)
+	MOVB BL, 2(AX)
+	JMP  move_0__9acb044f
+
+move_1or2__9acb044f:
+	MOVB (SP), DL
+	MOVB -1(SP)(CX*1), BL
+	MOVB DL, (AX)
+	MOVB BL, -1(AX)(CX*1)
+
+move_0__9acb044f:
+	// v = Pad(xn, 128)
+	// Update(v)
+	MOVOU (SP), X6
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// 修 s0：装载 v 前栈上 16-|cn| 那段没清过，
+	// 上面算出来的值混进了脏字节，这里按剩余长度逐段清回去。
+	// 其实也可以在装载前先清，但那样分支更多，这里更省事。
+	TESTQ CX, CX
+	JEQ   clear_0__9acb0450
+	CMPQ  CX, $0x02
+	JBE   clear_1or2__9acb0450
+	CMPQ  CX, $0x04
+	JB    clear_3__9acb0450
+	JBE   clear_4__9acb0450
+	CMPQ  CX, $0x08
+	JB    clear_5through7__9acb0450
+	JBE   clear_8__9acb0450
+	CMPQ  CX, $0x10
+	JBE   clear_9through16__9acb0450
+
+clear_9through16__9acb0450:
+	XORQ AX, AX
+	MOVQ AX, (SP)
+	MOVQ AX, -8(SP)(CX*1)
+	JMP  clear_0__9acb0450
+
+clear_8__9acb0450:
+	XORQ AX, AX
+	MOVQ AX, (SP)
+	JMP  clear_0__9acb0450
+
+clear_5through7__9acb0450:
+	XORL AX, AX
+	MOVL AX, (SP)
+	MOVL AX, -4(SP)(CX*1)
+	JMP  clear_0__9acb0450
+
+clear_4__9acb0450:
+	XORL AX, AX
+	MOVL AX, (SP)
+	JMP  clear_0__9acb0450
+
+clear_3__9acb0450:
+	XORW AX, AX
+	MOVW AX, (SP)
+	MOVB AL, 2(SP)
+	JMP  clear_0__9acb0450
+
+clear_1or2__9acb0450:
+	XORB AL, AL
+	MOVB AL, (SP)
+	MOVB AL, -1(SP)(CX*1)
+
+clear_0__9acb0450:
+	MOVOU (SP), X6
+	PXOR  X6, X0
+
+finalize:
+	MOVQ additionalData_len+96(FP), AX
+	MOVQ ciphertext_len+48(FP), CX
+
+	// t = S3 ^ (LE64(ad_len) || LE64(msg_len))
+	SHLQ   $0x03, AX
+	SHLQ   $0x03, CX
+	MOVQ   AX, X6
+	PINSRQ $0x01, CX, X6
+	PXOR   X3, X6
+	MOVOU  X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR  X6, X0
+	MOVOU X5, X7
+
+	MOVOU  X4, X8
+	AESENC X5, X8
+	MOVOU  X8, X5
+
+	MOVOU  X3, X8
+	AESENC X4, X8
+	MOVOU  X8, X4
+
+	MOVOU  X2, X8
+	AESENC X3, X8
+	MOVOU  X8, X3
+
+	MOVOU  X1, X8
+	AESENC X2, X8
+	MOVOU  X8, X2
+
+	MOVOU  X0, X8
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	AESENC X0, X7
+	MOVOU  X7, X0
+
+	PXOR X6, X0
+
+	// tag = S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5
+	MOVOU X0, X0
+	PXOR  X1, X0
+	PXOR  X2, X0
+	PXOR  X3, X0
+	PXOR  X4, X0
+	PXOR  X5, X0
+
+	// 常数时间比较标签，耗时与结果无关，防时序侧信道
+	MOVQ     tag_base+64(FP), AX
+	MOVOU    (AX), X1
+	PCMPEQB  X1, X0
+	PMOVMSKB X0, AX
+	CMPL     AX, $0x0000ffff
+	SETEQ    ok+112(FP)
+	PXOR     X0, X0
+	MOVOU    X0, (SP)
+	PXOR     X0, X0
+	PXOR     X1, X1
+	PXOR     X2, X2
+	PXOR     X3, X3
+	PXOR     X4, X4
+	PXOR     X5, X5
+	PXOR     X6, X6
+	RET
+
+// func cpuSupportsAES() bool
+// 通过 CPUID 检测 AES-NI（ECX bit25）与 SSE4.1（ECX bit19）。
+// 汇编里实际用到的是 AESENC 与 PSHUFB，PSHUFB 属 SSSE3（bit9）；
+// 这里按 SSE4.1 判定，它是 SSSE3 的超集，取值更保守。
+// CPUID 会覆盖 BX，而 BX 属于被调用者保存寄存器，先存到 R9 再恢复。
+TEXT ·cpuSupportsAES(SB), NOSPLIT, $0-1
+	MOVQ	BX, R9
+	MOVL	$1, AX
+	MOVL	$0, CX
+	CPUID
+	MOVL	CX, AX
+	ANDL	$0x02000000, AX	// bit25: AES-NI
+	JZ	nosupport
+	MOVL	CX, AX
+	ANDL	$0x00080000, AX	// bit19: SSE4.1
+	JZ	nosupport
+	MOVQ	R9, BX
+	MOVB	$1, ret+0(FP)
+	RET
+nosupport:
+	MOVQ	R9, BX
+	MOVB	$0, ret+0(FP)
+	RET
+
+// rev64mask 是 PSHUFB 用的 64 位内字节反转掩码。
+// 状态字在内存里是 {Hi, Lo} 两个小端 64 位字，AES 轮函数要的是大端字节序，
+// 载入与写回时各做一次反转即可互转。
+DATA rev64mask<>+0(SB)/8, $0x0001020304050607
+DATA rev64mask<>+8(SB)/8, $0x08090a0b0c0d0e0f
+GLOBL rev64mask<>(SB), RODATA|NOPTR, $16
+
+// func update128LAsm(s *State128L, m *[32]byte)
+// 单块状态更新：S'0 = AESRound(S7, S0^M0)、S'4 = AESRound(S3, S4^M1) 等 8 条轮函数。
+// 先做 8 条 AESRound，再把 M0、M1 异或进 S0、S4：AESRound 对轮密钥是线性的，
+// 先算轮函数再异或与先异或再算轮函数等价。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·update128LAsm(SB), NOSPLIT, $0-16
+	MOVQ  s+0(FP), AX
+	MOVQ  m+8(FP), CX
+	MOVOU rev64mask<>+0(SB), X0
+
+	// 载入状态并转成大端
+	MOVOU  (AX), X1
+	PSHUFB X0, X1
+	MOVOU  16(AX), X2
+	PSHUFB X0, X2
+	MOVOU  32(AX), X3
+	PSHUFB X0, X3
+	MOVOU  48(AX), X4
+	PSHUFB X0, X4
+	MOVOU  64(AX), X5
+	PSHUFB X0, X5
+	MOVOU  80(AX), X6
+	PSHUFB X0, X6
+	MOVOU  96(AX), X7
+	PSHUFB X0, X7
+	MOVOU  112(AX), X8
+	PSHUFB X0, X8
+	MOVOU  (CX), X9
+	MOVOU  16(CX), X10
+	MOVOU  X8, X11
+
+	// S[7] = AESRound(S[6], S[7])
+	MOVOU  X7, X12
+	AESENC X8, X12
+	MOVOU  X12, X8
+
+	// S[6] = AESRound(S[5], S[6])
+	MOVOU  X6, X12
+	AESENC X7, X12
+	MOVOU  X12, X7
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X5, X12
+	AESENC X6, X12
+	MOVOU  X12, X6
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X4, X12
+	AESENC X5, X12
+	MOVOU  X12, X5
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X3, X12
+	AESENC X4, X12
+	MOVOU  X12, X4
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X2, X12
+	AESENC X3, X12
+	MOVOU  X12, X3
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X1, X12
+	AESENC X2, X12
+	MOVOU  X12, X2
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X1, X11
+	MOVOU  X11, X1
+
+	// S[0] ^= M0
+	PXOR X9, X1
+
+	// S[4] ^= M1
+	PXOR X10, X5
+
+	// 写回状态并转回小端
+	PSHUFB X0, X1
+	MOVOU  X1, (AX)
+	PSHUFB X0, X2
+	MOVOU  X2, 16(AX)
+	PSHUFB X0, X3
+	MOVOU  X3, 32(AX)
+	PSHUFB X0, X4
+	MOVOU  X4, 48(AX)
+	PSHUFB X0, X5
+	MOVOU  X5, 64(AX)
+	PSHUFB X0, X6
+	MOVOU  X6, 80(AX)
+	PSHUFB X0, X7
+	MOVOU  X7, 96(AX)
+	PSHUFB X0, X8
+	MOVOU  X8, 112(AX)
+	RET
+
+// func update256Asm(s *State256, m *[16]byte)
+// 单块状态更新：S'0 = AESRound(S5, S0^M) 等 6 条轮函数，M 在轮函数之后异或进 S0。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·update256Asm(SB), NOSPLIT, $0-16
+	MOVQ  s+0(FP), AX
+	MOVQ  m+8(FP), CX
+	MOVOU rev64mask<>+0(SB), X0
+
+	// 载入状态并转成大端
+	MOVOU  (AX), X1
+	PSHUFB X0, X1
+	MOVOU  16(AX), X2
+	PSHUFB X0, X2
+	MOVOU  32(AX), X3
+	PSHUFB X0, X3
+	MOVOU  48(AX), X4
+	PSHUFB X0, X4
+	MOVOU  64(AX), X5
+	PSHUFB X0, X5
+	MOVOU  80(AX), X6
+	PSHUFB X0, X6
+	MOVOU  (CX), X7
+	MOVOU  X6, X8
+
+	// S[5] = AESRound(S[4], S[5])
+	MOVOU  X5, X9
+	AESENC X6, X9
+	MOVOU  X9, X6
+
+	// S[4] = AESRound(S[3], S[4])
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+
+	// S[3] = AESRound(S[2], S[3])
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+
+	// S[2] = AESRound(S[1], S[2])
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+
+	// S[1] = AESRound(S[0], S[1])
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+
+	// S[0] = AESRound(tmp, S[0])
+	AESENC X1, X8
+	MOVOU  X8, X1
+
+	// S[0] ^= M
+	PXOR X7, X1
+
+	// 写回状态并转回小端
+	PSHUFB X0, X1
+	MOVOU  X1, (AX)
+	PSHUFB X0, X2
+	MOVOU  X2, 16(AX)
+	PSHUFB X0, X3
+	MOVOU  X3, 32(AX)
+	PSHUFB X0, X4
+	MOVOU  X4, 48(AX)
+	PSHUFB X0, X5
+	MOVOU  X5, 64(AX)
+	PSHUFB X0, X6
+	MOVOU  X6, 80(AX)
+	PXOR   X1, X1
+	PXOR   X2, X2
+	PXOR   X3, X3
+	PXOR   X4, X4
+	PXOR   X5, X5
+	PXOR   X6, X6
+	RET
+
+// func absorb128LAsm(s *State128L, src []byte, laneOff, step, count int)
+// 按 step 字节步长连续吸收整块（只更新状态、不产生输出），状态全程留在寄存器里：
+// 第 k 块的 m0 在 src[laneOff+k*step]，m1 在 src[laneOff+k*step+step/2]。
+//
+// step 取 32 是 AEGIS-128L 自身；取 64 / 128 时分别是 AEGIS-128X2 / 128X4
+// 单个 lane 的数据布局。用于 AEGISMAC 与附加认证数据的整段吸收。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·absorb128LAsm(SB), NOSPLIT, $0-56
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  laneOff+32(FP), DI
+	MOVQ  step+40(FP), R8
+	MOVQ  count+48(FP), R13
+	ADDQ  DI, DX
+	MOVQ  R8, R10
+	SARQ  $1, R10              // half = step/2
+	TESTQ R8, R8               // step 为 0 表示固定块：m1 恒取块内 +16，DX 不前进
+	JNZ   ahalf
+	MOVQ  $16, R10
+ahalf:
+	TESTQ R13, R13
+	JZ    adone
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+	MOVOU 96(AX), X6
+	PSHUFB X15, X6
+	MOVOU 112(AX), X7
+	PSHUFB X15, X7
+
+aloop:
+	MOVOU (DX), X10
+	MOVQ  DX, R12
+	ADDQ  R10, R12
+	MOVOU (R12), X11
+
+	// S'7 = AESRound(S6, S7) … S'1 = AESRound(S0, S1)
+	MOVOU  X7, X12
+	MOVOU  X6, X13
+	AESENC X7, X13
+	MOVOU  X13, X7
+	MOVOU  X5, X13
+	AESENC X6, X13
+	MOVOU  X13, X6
+	MOVOU  X4, X13
+	AESENC X5, X13
+	MOVOU  X13, X5
+	MOVOU  X3, X13
+	AESENC X4, X13
+	MOVOU  X13, X4
+	PXOR   X11, X4             // S'4 ^= M1
+	MOVOU  X2, X13
+	AESENC X3, X13
+	MOVOU  X13, X3
+	MOVOU  X1, X13
+	AESENC X2, X13
+	MOVOU  X13, X2
+	MOVOU  X0, X13
+	AESENC X1, X13
+	MOVOU  X13, X1
+
+	// S'0 = AESRound(S7, S0 ^ M0)
+	AESENC X0, X12
+	PXOR   X10, X12
+	MOVOU  X12, X0
+
+	ADDQ R8, DX
+	DECQ R13
+	JNZ  aloop
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+	PSHUFB X15, X6
+	MOVOU  X6, 96(AX)
+	PSHUFB X15, X7
+	MOVOU  X7, 112(AX)
+
+adone:
+	RET
+
+// func absorb256Asm(s *State256, src []byte, laneOff, step, count int)
+// 按 step 字节步长连续吸收整块（只更新状态、不产生输出），状态全程留在寄存器里：
+// 第 k 块的 m 在 src[laneOff+k*step]。
+//
+// step 取 16 是 AEGIS-256 自身；取 32 / 64 时分别是 AEGIS-256X2 / 256X4
+// 单个 lane 的数据布局。用于 AEGISMAC 与附加认证数据的整段吸收。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·absorb256Asm(SB), NOSPLIT, $0-56
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  laneOff+32(FP), DI
+	MOVQ  step+40(FP), R8
+	MOVQ  count+48(FP), R13
+	ADDQ  DI, DX
+	TESTQ R13, R13
+	JZ    bdone
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+
+bloop:
+	MOVOU (DX), X7
+
+	// S'5 = AESRound(S4, S5) … S'1 = AESRound(S0, S1)
+	MOVOU  X5, X8
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	// S'0 = AESRound(S5, S0 ^ M)
+	AESENC X0, X8
+	PXOR   X7, X8
+	MOVOU  X8, X0
+
+	ADDQ R8, DX
+	DECQ R13
+	JNZ  bloop
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+
+bdone:
+	RET
+
+// func absorbCtx128LAsm(s *State128L, m0, m1, ctx Uint128, count int)
+// 用同一消息块 (m0, m1) 连续更新 count 次，每轮更新前先把 ctx 异或进 S3 与 S7。
+// 供 X 系列的 lane 初始化使用：消息块与上下文块都按值传入，状态全程留在寄存器里，
+// 一次调用做完整段，既不用铺缓冲也不会让局部数组逃逸。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·absorbCtx128LAsm(SB), NOSPLIT, $0-64
+	MOVQ  s+0(FP), AX
+	MOVQ  count+56(FP), R13
+	TESTQ R13, R13
+	JZ    acdone
+
+	// 消息块与上下文块拼成 16 字节串：两个 64 位半各做一次 BSWAPQ 还原成内存字节序
+	MOVQ  m0_Hi+8(FP), DI
+	MOVQ  m0_Lo+16(FP), R9
+	BSWAPQ DI
+	BSWAPQ R9
+	MOVQ  DI, X10
+	MOVQ  R9, X11
+	PSLLDQ $8, X11
+	POR   X11, X10
+
+	MOVQ  m1_Hi+24(FP), DI
+	MOVQ  m1_Lo+32(FP), R9
+	BSWAPQ DI
+	BSWAPQ R9
+	MOVQ  DI, X11
+	MOVQ  R9, X12
+	PSLLDQ $8, X12
+	POR   X12, X11
+
+	MOVQ  ctx_Hi+40(FP), DI
+	MOVQ  ctx_Lo+48(FP), R9
+	BSWAPQ DI
+	BSWAPQ R9
+	MOVQ  DI, X14
+	MOVQ  R9, X9
+	PSLLDQ $8, X9
+	POR   X9, X14
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+	MOVOU 96(AX), X6
+	PSHUFB X15, X6
+	MOVOU 112(AX), X7
+	PSHUFB X15, X7
+
+acloop:
+	// S3 ^= ctx、S7 ^= ctx
+	PXOR X14, X3
+	PXOR X14, X7
+
+	// S'7 = AESRound(S6, S7) … S'1 = AESRound(S0, S1)
+	MOVOU  X7, X12
+	MOVOU  X6, X13
+	AESENC X7, X13
+	MOVOU  X13, X7
+	MOVOU  X5, X13
+	AESENC X6, X13
+	MOVOU  X13, X6
+	MOVOU  X4, X13
+	AESENC X5, X13
+	MOVOU  X13, X5
+	MOVOU  X3, X13
+	AESENC X4, X13
+	MOVOU  X13, X4
+	PXOR   X11, X4             // S'4 ^= M1
+	MOVOU  X2, X13
+	AESENC X3, X13
+	MOVOU  X13, X3
+	MOVOU  X1, X13
+	AESENC X2, X13
+	MOVOU  X13, X2
+	MOVOU  X0, X13
+	AESENC X1, X13
+	MOVOU  X13, X1
+
+	// S'0 = AESRound(S7, S0 ^ M0)
+	AESENC X0, X12
+	PXOR   X10, X12
+	MOVOU  X12, X0
+
+	DECQ R13
+	JNZ  acloop
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+	PSHUFB X15, X6
+	MOVOU  X6, 96(AX)
+	PSHUFB X15, X7
+	MOVOU  X7, 112(AX)
+
+acdone:
+	RET
+
+// func absorbCtx256Asm(s *State256, src []byte, laneOff, step, count int, ctxHi, ctxLo uint64)
+// 与 absorb256Asm 相同，只是每轮更新前先把 128 位上下文块异或进 S3 与 S5。
+// 供 AEGIS-256X 系列的 lane 初始化使用：16 轮消息块由调用方铺好，一次调用做完。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·absorbCtx256Asm(SB), NOSPLIT, $0-72
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  laneOff+32(FP), DI
+	MOVQ  step+40(FP), R8
+	MOVQ  count+48(FP), R13
+	ADDQ  DI, DX
+	TESTQ R13, R13
+	JZ    bcdone
+
+	// 上下文块拼成 16 字节串：两个 64 位半各做一次 BSWAPQ 还原成内存字节序，
+	// 与消息块一样直接参与异或。
+	MOVQ  ctxHi+56(FP), DI
+	MOVQ  ctxLo+64(FP), R9
+	BSWAPQ DI
+	BSWAPQ R9
+	MOVQ  DI, X6
+	MOVQ  R9, X10
+	PSLLDQ $8, X10
+	POR   X10, X6
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+
+bcloop:
+	MOVOU (DX), X7
+
+	// S3 ^= ctx、S5 ^= ctx
+	PXOR X6, X3
+	PXOR X6, X5
+
+	// S'5 = AESRound(S4, S5) … S'1 = AESRound(S0, S1)
+	MOVOU  X5, X8
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	// S'0 = AESRound(S5, S0 ^ M)
+	AESENC X0, X8
+	PXOR   X7, X8
+	MOVOU  X8, X0
+
+	ADDQ R8, DX
+	DECQ R13
+	JNZ  bcloop
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+
+bcdone:
+	RET
+
+// func crypt128LAsm(s *State128L, dst, src []byte, laneOff, step, count, dec int)
+// 按 step 字节步长连续处理整块，状态全程留在 XMM 寄存器里：
+// 第 k 块的 m0 在 src[laneOff+k*step]，m1 在 src[laneOff+k*step+step/2]，
+// 明文/密文写回 dst 的同两个位置。只处理完整块，尾巴由调用方处理。
+//
+// step 取 32 是 AEGIS-128L 自身；取 64 / 128 时分别是 AEGIS-128X2 / 128X4
+// 单个 lane 的数据布局（各 lane 的 16 字节在块内交错，m1 偏移恒为 step/2）。
+// dec 非 0 表示解密方向：先异或出明文，再用明文更新状态。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·crypt128LAsm(SB), NOSPLIT, $0-88
+	MOVQ  s+0(FP), AX
+	MOVQ  dst_base+8(FP), BX
+	MOVQ  src_base+32(FP), DX
+	MOVQ  laneOff+56(FP), DI
+	MOVQ  step+64(FP), R8
+	MOVQ  count+72(FP), R13
+	MOVQ  dec+80(FP), R9
+	// count 为 0 时状态一个字节都不能动，直接返回。
+	TESTQ R13, R13
+	JNZ   cload
+	RET
+
+cload:
+	ADDQ  DI, BX               // dst 移到本 lane 的起始位置
+	ADDQ  DI, DX               // src 移到本 lane 的起始位置
+	MOVQ  R8, R10
+	SARQ  $1, R10              // half = step/2，即 m1 相对 m0 的偏移
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+	MOVOU 96(AX), X6
+	PSHUFB X15, X6
+	MOVOU 112(AX), X7
+	PSHUFB X15, X7
+
+loop:
+	// z0 = S6 ^ S1 ^ (S2 & S3)
+	MOVOU X2, X8
+	PAND  X3, X8
+	PXOR  X1, X8
+	PXOR  X6, X8
+
+	// z1 = S2 ^ S5 ^ (S6 & S7)
+	MOVOU X6, X9
+	PAND  X7, X9
+	PXOR  X5, X9
+	PXOR  X2, X9
+
+	// 取本块的两段 16 字节：m0 在块首，m1 在块首 + half
+	MOVOU (DX), X10
+	MOVQ  DX, R12
+	ADDQ  R10, R12
+	MOVOU (R12), X11
+	MOVQ  BX, R11
+	ADDQ  R10, R11
+
+	TESTQ R9, R9
+	JNZ   decPath
+
+	// 加密：明文 ^ 密钥流 得到密文并写出，状态用明文更新
+	PXOR  X10, X8
+	PXOR  X11, X9
+	MOVOU X8, (BX)
+	MOVOU X9, (R11)
+	JMP   update
+
+decPath:
+	// 解密：密文 ^ 密钥流 得到明文并写出，状态用明文更新
+	PXOR  X8, X10
+	PXOR  X9, X11
+	MOVOU X10, (BX)
+	MOVOU X11, (R11)
+
+update:
+	// S'7 = AESRound(S6, S7) … S'1 = AESRound(S0, S1)
+	MOVOU  X7, X12
+	MOVOU  X6, X13
+	AESENC X7, X13
+	MOVOU  X13, X7
+	MOVOU  X5, X13
+	AESENC X6, X13
+	MOVOU  X13, X6
+	MOVOU  X4, X13
+	AESENC X5, X13
+	MOVOU  X13, X5
+	MOVOU  X3, X13
+	AESENC X4, X13
+	MOVOU  X13, X4
+	PXOR   X11, X4             // S'4 ^= M1
+	MOVOU  X2, X13
+	AESENC X3, X13
+	MOVOU  X13, X3
+	MOVOU  X1, X13
+	AESENC X2, X13
+	MOVOU  X13, X2
+	MOVOU  X0, X13
+	AESENC X1, X13
+	MOVOU  X13, X1
+
+	// S'0 = AESRound(S7, S0 ^ M0)
+	AESENC X0, X12
+	PXOR   X10, X12
+	MOVOU  X12, X0
+
+	ADDQ R8, BX
+	ADDQ R8, DX
+	DECQ R13
+	JNZ  loop
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+	PSHUFB X15, X6
+	MOVOU  X6, 96(AX)
+	PSHUFB X15, X7
+	MOVOU  X7, 112(AX)
+	RET
+
+// func crypt256Asm(s *State256, dst, src []byte, laneOff, step, count, dec int)
+// 按 step 字节步长连续处理整块，状态全程留在 XMM 寄存器里：
+// 第 k 块的 m 在 src[laneOff+k*step]，明文/密文写回 dst 的同一位置。
+//
+// step 取 16 是 AEGIS-256 自身；取 32 / 64 时分别是 AEGIS-256X2 / 256X4
+// 单个 lane 的数据布局（各 lane 的 16 字节在块内交错）。
+// dec 非 0 表示解密方向。
+// 需要 CPU 支持: AES、SSE2、SSSE3
+TEXT ·crypt256Asm(SB), NOSPLIT, $0-88
+	MOVQ  s+0(FP), AX
+	MOVQ  dst_base+8(FP), BX
+	MOVQ  src_base+32(FP), DX
+	MOVQ  laneOff+56(FP), DI
+	MOVQ  step+64(FP), R8
+	MOVQ  count+72(FP), R13
+	MOVQ  dec+80(FP), R9
+	// count 为 0 时状态一个字节都不能动，直接返回。
+	TESTQ R13, R13
+	JNZ   load256
+	RET
+
+load256:
+	ADDQ  DI, BX               // dst 移到本 lane 的起始位置
+	ADDQ  DI, DX               // src 移到本 lane 的起始位置
+
+	// 载入状态并转成大端
+	MOVOU rev64mask<>+0(SB), X15
+	MOVOU (AX), X0
+	PSHUFB X15, X0
+	MOVOU 16(AX), X1
+	PSHUFB X15, X1
+	MOVOU 32(AX), X2
+	PSHUFB X15, X2
+	MOVOU 48(AX), X3
+	PSHUFB X15, X3
+	MOVOU 64(AX), X4
+	PSHUFB X15, X4
+	MOVOU 80(AX), X5
+	PSHUFB X15, X5
+
+loop256:
+	// z = S5 ^ S4 ^ S1 ^ (S2 & S3)
+	MOVOU X2, X6
+	PAND  X3, X6
+	PXOR  X1, X6
+	PXOR  X4, X6
+	PXOR  X5, X6
+
+	MOVOU (DX), X7
+
+	TESTQ R9, R9
+	JNZ   decPath256
+
+	// 加密：明文 ^ 密钥流 得到密文并写出，状态用明文更新
+	PXOR  X7, X6
+	MOVOU X6, (BX)
+	JMP   update256
+
+decPath256:
+	// 解密：密文 ^ 密钥流 得到明文并写出，状态用明文更新
+	PXOR  X6, X7
+	MOVOU X7, (BX)
+
+update256:
+	// S'5 = AESRound(S4, S5) … S'1 = AESRound(S0, S1)
+	MOVOU  X5, X8
+	MOVOU  X4, X9
+	AESENC X5, X9
+	MOVOU  X9, X5
+	MOVOU  X3, X9
+	AESENC X4, X9
+	MOVOU  X9, X4
+	MOVOU  X2, X9
+	AESENC X3, X9
+	MOVOU  X9, X3
+	MOVOU  X1, X9
+	AESENC X2, X9
+	MOVOU  X9, X2
+	MOVOU  X0, X9
+	AESENC X1, X9
+	MOVOU  X9, X1
+
+	// S'0 = AESRound(S5, S0 ^ M)
+	AESENC X0, X8
+	PXOR   X7, X8
+	MOVOU  X8, X0
+
+	ADDQ R8, BX
+	ADDQ R8, DX
+	DECQ R13
+	JNZ  loop256
+
+	// 写回状态并转回小端
+	PSHUFB X15, X0
+	MOVOU  X0, (AX)
+	PSHUFB X15, X1
+	MOVOU  X1, 16(AX)
+	PSHUFB X15, X2
+	MOVOU  X2, 32(AX)
+	PSHUFB X15, X3
+	MOVOU  X3, 48(AX)
+	PSHUFB X15, X4
+	MOVOU  X4, 64(AX)
+	PSHUFB X15, X5
+	MOVOU  X5, 80(AX)
+	RET

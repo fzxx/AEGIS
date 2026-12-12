@@ -1,0 +1,478 @@
+name: Build, Test and Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release from this run
+        type: boolean
+        required: false
+        default: false
+      version:
+        description: Version to publish, empty means the latest heading in CHANGELOG.md
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Code Style
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted by gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet (amd64 assembly path)
+        run: go vet ./...
+      - name: go vet (pure Go scalar path)
+        run: go vet -tags purego ./...
+      - name: go vet (linux/arm64)
+        run: GOOS=linux GOARCH=arm64 go vet ./...
+      - name: go vet (linux/arm64 purego)
+        run: GOOS=linux GOARCH=arm64 go vet -tags purego ./...
+      - name: go vet (darwin/arm64)
+        run: GOOS=darwin GOARCH=arm64 go vet ./...
+      - name: go test compile (darwin/arm64)
+        run: GOOS=darwin GOARCH=arm64 go test -c -o /dev/null .
+      - name: go vet (windows/amd64)
+        run: GOOS=windows GOARCH=amd64 go vet ./...
+      - name: go vet (windows/arm64)
+        run: GOOS=windows GOARCH=arm64 go vet ./...
+      - name: go vet (freebsd/arm64)
+        run: GOOS=freebsd GOARCH=arm64 go vet ./...
+
+  test:
+    name: Unit Test (${{ matrix.label }}, ${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, label: assembly, tags: "", race: "", go: "1.25.x"}
+          - {os: ubuntu-latest, label: scalar, tags: purego, race: "", go: "1.25.x"}
+          - {os: ubuntu-latest, label: assembly, tags: "", race: "", go: stable}
+          - {os: ubuntu-latest, label: race, tags: "", race: "-race", go: stable}
+          - {os: ubuntu-24.04-arm, label: assembly, tags: "", race: "", go: stable}
+          - {os: ubuntu-24.04-arm, label: scalar, tags: purego, race: "", go: stable}
+          # windows/amd64 是发布产物，必须有真实执行覆盖
+          - {os: windows-latest, label: assembly, tags: "", race: "", go: stable}
+          - {os: windows-latest, label: scalar, tags: purego, race: "", go: stable}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+      - name: go test
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-count=1)
+          if [ -n "${{ matrix.race }}" ]; then
+            args+=("${{ matrix.race }}")
+          fi
+          if [ -n "${{ matrix.tags }}" ]; then
+            args+=(-tags "${{ matrix.tags }}")
+          fi
+          go test "${args[@]}" ./...
+      - name: Backend must be the hardware path
+        if: matrix.tags == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cli -selftest < /dev/null | tee backend.log
+          # 有 AES 的 runner 上走到 scalar 就说明探测层退化了
+          grep -Eq '加速后端: (amd64/aes-ni|arm64/aes-neon)' backend.log
+
+  fuzz:
+    name: Fuzz Test (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - FuzzSealOpen
+          - FuzzMacSplit
+          - FuzzDecryptNoPanic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: Restore corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: testdata/fuzz/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-${{ matrix.target }}-
+      - name: Fuzz 60s
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 60s .
+      - name: Save corpus
+        if: always()
+        run: |
+          set -euo pipefail
+          corpus="testdata/fuzz/${{ matrix.target }}"
+          src="$(go env GOCACHE)/fuzz/$(go list -m)/${{ matrix.target }}"
+          mkdir -p "$corpus"
+          if [ -d "$src" ]; then
+            cp -n "$src"/* "$corpus"/ || true
+          fi
+          ls -t "$corpus" | tail -n +5001 | while read -r f; do rm -f "$corpus/$f"; done
+          echo "corpus entries: $(ls "$corpus" | wc -l)"
+      - name: Upload corpus
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: testdata/fuzz/
+          if-no-files-found: ignore
+
+  build:
+    name: Cross Compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: Build six platforms two paths
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for tags in "" "purego"; do
+            if [ -n "$tags" ]; then
+              tagflag="-tags $tags"
+              suffix="-purego"
+            else
+              tagflag=""
+              suffix=""
+            fi
+            for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+              goos="${target%%/*}"
+              goarch="${target##*/}"
+              ext=""
+              if [ "$goos" = "windows" ]; then ext=".exe"; fi
+              out="dist/AEGIS-${goos}-${goarch}${suffix}${ext}"
+              echo "build ${goos}/${goarch} tags='${tags}' -> ${out}"
+              GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+                go build -trimpath -buildvcs=false -ldflags="-s -w" $tagflag -o "$out" ./cli
+            done
+          done
+          ls -l dist
+      - name: Smoke test linux/amd64
+        run: |
+          set -euo pipefail
+          ./dist/AEGIS-linux-amd64 -selftest < /dev/null | tee selftest.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest.log
+          done
+          ./dist/AEGIS-linux-amd64 -rfc < /dev/null | tee rfc.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' rfc.log
+      - name: Smoke test linux/amd64 purego
+        run: |
+          set -euo pipefail
+          ./dist/AEGIS-linux-amd64-purego -selftest < /dev/null | tee selftest-purego.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest-purego.log
+          done
+          ./dist/AEGIS-linux-amd64-purego -rfc < /dev/null | tee rfc-purego.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' rfc-purego.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AEGIS
+          path: dist/
+          if-no-files-found: error
+
+  smoke:
+    name: Artifact Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    needs: [build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 交叉编译只能证明能生成，跑起来才算数
+          - {os: ubuntu-24.04-arm, bin: AEGIS-linux-arm64}
+          - {os: windows-latest, bin: AEGIS-windows-amd64.exe}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AEGIS
+          path: dist
+      - name: Run self-test and RFC vectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/${{ matrix.bin }}"
+          chmod +x "$bin"
+          "$bin" -selftest < /dev/null | tee selftest.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest.log
+          done
+          # 有 AES 的平台上落到 scalar，说明探测层或装配层退化了
+          grep -Eq '加速后端: (amd64/aes-ni|arm64/aes-neon)' selftest.log
+          "$bin" -rfc < /dev/null | tee rfc.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' rfc.log
+      - name: Hardware and scalar must agree
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/${{ matrix.bin }}"
+          rm -rf cross-hw cross-go && mkdir -p cross-hw cross-go
+          ( cd cross-hw && "../$bin" -vectors -count 1 < /dev/null )
+          AEGIS_PUREGO=1 "$bin" -verify cross-hw/test_vectors.json < /dev/null | tee cross-hw.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' cross-hw.log
+          ( cd cross-go && AEGIS_PUREGO=1 "../$bin" -vectors -count 1 < /dev/null )
+          "$bin" -verify cross-go/test_vectors.json < /dev/null | tee cross-go.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' cross-go.log
+
+  # darwin 的探测分支与 #ifdef GOOS_darwin 的 DIT 汇编只有真机跑得到，交叉编译验证不了。
+  # 该账户的 macOS 作业会 0 秒被取消且未分配 runner，说明没有 macOS 额度，
+  # 所以默认跳过；在 Settings → Secrets and variables → Actions → Variables
+  # 里加 AEGIS_ENABLE_MACOS=true 即可开启，届时本作业与 lint 的 darwin 交叉编译共同覆盖 darwin。
+  macos:
+    name: macOS darwin/arm64
+    runs-on: macos-14
+    timeout-minutes: 30
+    needs: [build]
+    if: vars.AEGIS_ENABLE_MACOS == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: true
+      - name: go test
+        run: go test -count=1 ./...
+      - name: Backend must be the hardware path
+        run: |
+          set -euo pipefail
+          go run ./cli -selftest < /dev/null | tee backend.log
+          grep -Eq '加速后端: arm64/aes-neon' backend.log
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AEGIS
+          path: dist
+      - name: Artifact self-test and RFC vectors
+        run: |
+          set -euo pipefail
+          bin="dist/AEGIS-darwin-arm64"
+          chmod +x "$bin"
+          "$bin" -selftest < /dev/null | tee selftest.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest.log
+          done
+          grep -Eq '加速后端: arm64/aes-neon' selftest.log
+          "$bin" -rfc < /dev/null | tee rfc.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' rfc.log
+
+  cli:
+    name: CLI Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: Build
+        run: go build -trimpath -buildvcs=false -ldflags="-s -w" -o AEGIS ./cli
+      - name: Flag -rfc
+        run: |
+          set -euo pipefail
+          ./AEGIS -rfc < /dev/null | tee rfc.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' rfc.log
+      - name: Flag -selftest
+        run: |
+          set -euo pipefail
+          ./AEGIS -selftest < /dev/null | tee selftest.log
+          grep -Eq '加速后端: amd64/aes-ni' selftest.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest.log
+          done
+      - name: Env AEGIS_PUREGO=1 forces scalar
+        run: |
+          set -euo pipefail
+          AEGIS_PUREGO=1 ./AEGIS -selftest < /dev/null | tee selftest-purego.log
+          grep -Eq '加速后端: scalar' selftest-purego.log
+          for v in AEGIS-128L AEGIS-128X2 AEGIS-128X4 AEGIS-256 AEGIS-256X2 AEGIS-256X4 AEGIS-256-SIV; do
+            grep -q "${v} 自测通过" selftest-purego.log
+          done
+      - name: Vectors from both backends must match
+        run: |
+          set -euo pipefail
+          # 硬件路径生成的向量交给标量路径验证，反过来再做一遍：
+          # 两个后端只要有一位不同，这里就会失败
+          rm -rf cross-hw cross-go && mkdir -p cross-hw cross-go
+          ( cd cross-hw && ../AEGIS -vectors -count 1 < /dev/null )
+          AEGIS_PUREGO=1 ./AEGIS -verify cross-hw/test_vectors.json < /dev/null | tee cross-hw.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' cross-hw.log
+          ( cd cross-go && AEGIS_PUREGO=1 ../AEGIS -vectors -count 1 < /dev/null )
+          ./AEGIS -verify cross-go/test_vectors.json < /dev/null | tee cross-go.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' cross-go.log
+      - name: Flag -vectors
+        run: |
+          set -euo pipefail
+          mkdir -p ci-vectors
+          cd ci-vectors
+          ../AEGIS -vectors -count 1 < /dev/null | tee ../vectors.log
+          test -s test_vectors.json
+          grep -Eq '已生成 [1-9][0-9]* 条测试向量' ../vectors.log
+      - name: Flag -verify (generated file)
+        run: |
+          set -euo pipefail
+          cd ci-vectors
+          ../AEGIS -verify < /dev/null | tee ../verify-generated.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' ../verify-generated.log
+      - name: Flag -verify (repository file)
+        run: |
+          set -euo pipefail
+          ./AEGIS -verify test_vectors.json < /dev/null | tee verify-repo.log
+          grep -Eq '通过 [1-9][0-9]* / 失败 0' verify-repo.log
+      - name: Flag -verify (tampered file must fail)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          with open("ci-vectors/test_vectors.json", encoding="utf-8") as f:
+              data = json.load(f)
+          tag = data["vectors"][0]["tag"]
+          data["vectors"][0]["tag"] = ("0" if tag[0] != "0" else "1") + tag[1:]
+          with open("ci-vectors/tampered.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False)
+          PY
+          set +e
+          ./AEGIS -verify ci-vectors/tampered.json < /dev/null | tee tampered.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0 || { echo "tampered vector file was not reported as error"; exit 1; }
+          grep -Eq '失败 [1-9][0-9]*' tampered.log
+      - name: Flag -bench
+        run: |
+          set -euo pipefail
+          ./AEGIS -bench -bench-sizes 1024,1048576 -bench-time 200ms < /dev/null | tee bench.log
+          grep -q "MB/s" bench.log
+      - name: No arguments
+        run: |
+          set -euo pipefail
+          set +e
+          ./AEGIS < /dev/null | tee help.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -eq 1 || { echo "expected exit code 1 without arguments, got ${status}"; exit 1; }
+          for flag in -rfc -selftest -vectors -count -verify -bench -bench-sizes -bench-time; do
+            grep -q -- "$flag" help.log
+          done
+      - name: Collect logs
+        if: always()
+        run: |
+          for f in rfc.log selftest.log vectors.log verify-generated.log verify-repo.log tampered.log bench.log help.log; do
+            if [ -f "$f" ]; then
+              echo "===== ${f} ====="
+              cat "$f"
+            fi
+          done
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build, test, smoke]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AEGIS
+          path: dist
+      - name: Read version
+        id: version
+        run: |
+          set -euo pipefail
+          version="${{ github.event.inputs.version }}"
+          if [ -z "$version" ]; then
+            version="$(grep -m1 -oE '^## [0-9]+\.[0-9]+(\.[0-9]+)?' CHANGELOG.md | sed 's/^## //')"
+          fi
+          if [ -z "$version" ]; then
+            echo "cannot read version from CHANGELOG.md, pass the version input manually"
+            exit 1
+          fi
+          case "$version" in
+            v*) tag="$version" ;;
+            *) tag="v$version" ;;
+          esac
+          publish=true
+          if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+            tag_commit="$(git rev-list -n1 "$tag")"
+            if [ "$tag_commit" != "$(git rev-parse HEAD)" ]; then
+              echo "tag $tag already points to ${tag_commit:0:7}, not to HEAD"
+              echo "bump the version heading in CHANGELOG.md to publish a new release"
+              publish=false
+            fi
+          fi
+          awk -v v="$version" 'index($0, "## " v) == 1 {f=1; next} /^## / {f=0} f' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "$tag" > release-notes.md
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "tag: $tag, publish: $publish"
+      - name: Checksums
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --title "$tag" --notes-file release-notes.md --latest
+          else
+            gh release create "$tag" dist/* --title "$tag" --notes-file release-notes.md --latest
+          fi
+          gh release view "$tag" --json url,assets --jq '.url, (.assets[].name)'
