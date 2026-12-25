@@ -406,11 +406,75 @@ jobs:
             fi
           done
 
+  avx512:
+    name: AVX-512 VAES (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest 的机器池混有带/不带 AVX-512 的 CPU，多开几个分片提高碰到 AVX-512 的几率；
+        # 没碰到的分片只打印一行即通过，门禁作业检查是否有分片的 AVX-512 校验步骤真的执行成功。
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: CPU probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo || true
+          if grep -qw 'avx512f' /proc/cpuinfo && grep -qw 'avx512bw' /proc/cpuinfo && grep -qw 'vaes' /proc/cpuinfo; then
+            echo "AVX512_RUNNER=yes" | tee -a "$GITHUB_ENV"
+          else
+            echo "AVX512_RUNNER=no" | tee -a "$GITHUB_ENV"
+          fi
+      - name: AVX-512 correctness and speed
+        if: env.AVX512_RUNNER == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -run 'TestAmd64AVX512' -v . | tee avx512-test.log
+          go test -count=1 ./... | tee go-test.log
+          go run ./cli -selftest < /dev/null | tee selftest.log
+          grep -q 'amd64/aes-ni+vaes+avx512' selftest.log
+          go run ./cli -bench -bench-sizes 1048576 -bench-time 2s < /dev/null | tee bench.log
+          grep -q 'MB/s' bench.log
+      - name: No AVX-512 on this runner
+        if: env.AVX512_RUNNER != 'yes'
+        run: echo "runner has no AVX-512; shard skipped"
+
+  avx512-gate:
+    name: AVX-512 Coverage Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [avx512]
+    permissions:
+      actions: read
+    steps:
+      - name: At least one shard must have run on an AVX-512 runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 覆盖判定用作业步骤的结构化结论，不读日志、不产生任何临时工件：
+          # 至少一台分片的 AVX-512 校验步骤执行成功才算覆盖到位。
+          # 本次运行的作业总数远小于一页 100 条，无需翻页
+          hit="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("AVX-512 VAES")) | select(.steps[] | .name == "AVX-512 correctness and speed" and .conclusion == "success")] | length')"
+          echo "shards with a successful AVX-512 step: $hit"
+          test "$hit" -ge 1 || { echo "no shard ran on an AVX-512 runner"; exit 1; }
+
   release:
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build, test, smoke]
+    needs: [build, test, smoke, avx512, avx512-gate]
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'
     permissions:
       contents: write

@@ -15,6 +15,12 @@ func hwSnapshot() func() {
 	a1, a2 := hwAbsorb128L, hwAbsorb256
 	n1, n2 := hwAbsorbN128L, hwAbsorbN256
 	x1, x2 := hwInitLane128, hwInitLane256
+	v1 := hwCrypt128LVaes
+	v3, v4 := hwCrypt128XPairVaes, hwCrypt256XPairVaes
+	v5, v6 := hwCrypt128X4Vaes512, hwCrypt256X4Vaes512
+	v7 := hwAbsorb128LVaes
+	v8, v9 := hwAbsorb128XPairVaes, hwAbsorb256XPairVaes
+	v10, v11 := hwAbsorb128X4Vaes512, hwAbsorb256X4Vaes512
 	backend := hwBackend
 	return func() {
 		hwSeal128LTag, hwSeal256Tag = s1, s2
@@ -24,6 +30,12 @@ func hwSnapshot() func() {
 		hwAbsorb128L, hwAbsorb256 = a1, a2
 		hwAbsorbN128L, hwAbsorbN256 = n1, n2
 		hwInitLane128, hwInitLane256 = x1, x2
+		hwCrypt128LVaes = v1
+		hwCrypt128XPairVaes, hwCrypt256XPairVaes = v3, v4
+		hwCrypt128X4Vaes512, hwCrypt256X4Vaes512 = v5, v6
+		hwAbsorb128LVaes = v7
+		hwAbsorb128XPairVaes, hwAbsorb256XPairVaes = v8, v9
+		hwAbsorb128X4Vaes512, hwAbsorb256X4Vaes512 = v10, v11
 		hwBackend = backend
 	}
 }
@@ -38,6 +50,12 @@ func forcePureGo() func() {
 	hwAbsorb128L, hwAbsorb256 = nil, nil
 	hwAbsorbN128L, hwAbsorbN256 = nil, nil
 	hwInitLane128, hwInitLane256 = nil, nil
+	hwCrypt128LVaes = nil
+	hwCrypt128XPairVaes, hwCrypt256XPairVaes = nil, nil
+	hwCrypt128X4Vaes512, hwCrypt256X4Vaes512 = nil, nil
+	hwAbsorb128LVaes = nil
+	hwAbsorb128XPairVaes, hwAbsorb256XPairVaes = nil, nil
+	hwAbsorb128X4Vaes512, hwAbsorb256X4Vaes512 = nil, nil
 	hwBackend = "scalar"
 	return restore
 }

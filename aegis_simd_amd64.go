@@ -1,10 +1,61 @@
-// 硬件加速入口（amd64），汇编实现见 aegis_simd_amd64.s。
+// 硬件加速入口（amd64），汇编实现在 aegis_simd_amd64.s（AES-NI）、
+// aegis_simd_amd64_vaes.s（VAES）与 aegis_simd_amd64_avx512.s（AVX-512 VAES）。
 //go:build amd64 && gc && !purego
 
 package aegis
 
 //go:noescape
 func cpuSupportsAES() bool
+
+//go:noescape
+func cpuSupportsVAES() bool
+
+//go:noescape
+func cpuSupportsAVX512VAES() bool
+
+// VAES 256 位路径的 AEGIS-128L 连续块入口，语义同 crypt128LAsm 的 step=块长情形
+//
+//go:noescape
+func crypt128LVaesAsm(s *State128L, dst, src []byte, count, dec int)
+
+// AVX-512 四路拼轮的 128L 单实例入口。实测比 256 位 VAES 入口慢，
+// 默认派发不装配它；保留实现与测试，供后续改进后再接上。
+//
+//go:noescape
+func crypt128LVaes512Asm(s *State128L, dst, src []byte, count, dec int)
+
+// X 系列两 lane 并进 256 位的 VAES 入口：s 指向同一对相邻 lane
+//
+//go:noescape
+func crypt128XPairVaesAsm(s *State128L, dst, src []byte, laneOff, step, count, dec int)
+
+//go:noescape
+func crypt256XPairVaesAsm(s *State256, dst, src []byte, laneOff, step, count, dec int)
+
+// AVX-512 四 lane 并进 512 位的 VAES 入口：s 指向 4 个 lane 的起始
+//
+//go:noescape
+func crypt128X4Vaes512Asm(s *State128L, dst, src []byte, count, dec int)
+
+//go:noescape
+func crypt256X4Vaes512Asm(s *State256, dst, src []byte, count, dec int)
+
+// VAES 吸收入口：128L 单实例连续 32 字节块；X 系列按两 lane / 四 lane 宽度
+//
+//go:noescape
+func absorb128LVaesAsm(s *State128L, src []byte, count int)
+
+//go:noescape
+func absorb128XPairVaesAsm(s *State128L, src []byte, laneOff, step, count int)
+
+//go:noescape
+func absorb256XPairVaesAsm(s *State256, src []byte, laneOff, step, count int)
+
+//go:noescape
+func absorb128X4Vaes512Asm(s *State128L, src []byte, count int)
+
+//go:noescape
+func absorb256X4Vaes512Asm(s *State256, src []byte, count int)
 
 //go:noescape
 func seal128LAsm(key *[KeySize128L]byte, nonce *[NonceSize128L]byte, out, plaintext, additionalData, tag []byte)
@@ -111,6 +162,22 @@ func init() {
 	}
 
 	hwBackend = "amd64/aes-ni"
+	if cpuSupportsVAES() {
+		hwCrypt128LVaes = crypt128LVaesAsm
+		hwCrypt128XPairVaes = crypt128XPairVaesAsm
+		hwCrypt256XPairVaes = crypt256XPairVaesAsm
+		hwAbsorb128LVaes = absorb128LVaesAsm
+		hwAbsorb128XPairVaes = absorb128XPairVaesAsm
+		hwAbsorb256XPairVaes = absorb256XPairVaesAsm
+		hwBackend = "amd64/aes-ni+vaes"
+		if cpuSupportsAVX512VAES() {
+			hwCrypt128X4Vaes512 = crypt128X4Vaes512Asm
+			hwCrypt256X4Vaes512 = crypt256X4Vaes512Asm
+			hwAbsorb128X4Vaes512 = absorb128X4Vaes512Asm
+			hwAbsorb256X4Vaes512 = absorb256X4Vaes512Asm
+			hwBackend = "amd64/aes-ni+vaes+avx512"
+		}
+	}
 }
 
 // initLane256Asm 一次做完 256X 单个 lane 的 16 轮初始化。

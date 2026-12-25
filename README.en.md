@@ -17,7 +17,7 @@ AEGIS is a family of authenticated encryption algorithms built on the AES round 
 - **Selectable tag length**: 16 or 32 bytes (the 256-bit tag added by RFC 10032), with the tag kept separate from the ciphertext
 - **Unified one-shot and streaming**: with an in-memory source and an in-memory destination up to 1 MB, the whole message is decrypted into the destination and then verified, and the destination is zeroed on failure; above that threshold, or when streaming, data is processed in 4 MB chunks as it is decrypted and written
 - **AEGISMAC**: one-shot and streaming share a single function (pass a stream as `msg` to get streaming)
-- **Acceleration paths**: AES-NI on amd64 (requires AES + SSE4.1), AESE/AESMC + NEON on arm64 (plus VEOR3 when the SHA-3 extension is present), and in-memory output is written directly with no copy
+- **Acceleration paths**: AES-NI on amd64 (requires AES + SSE4.1); with AVX2 + VAES, contiguous AEGIS-128L blocks use 256-bit VAES (one instruction does two 128-bit AES rounds) and X2 / X4 pack two adjacent lanes into one 256-bit register; with AVX-512F + AVX-512BW + VAES, X4 packs its four lanes into one 512-bit register; AD absorption and AEGISMAC share the VAES entries; AESE/AESMC + NEON on arm64 (plus VEOR3 when the SHA-3 extension is present), and in-memory output is written directly with no copy
 - **Observable backend**: `aegis.Backend()` reports the implementation actually in use, and `AEGIS_PUREGO=1` forces the scalar path at run time for differential testing
 - **AEGIS-256-SIV**: a synthetic tag computed by AEGISMAC-256 plus the AEGIS-256 keystream; deterministic encryption, 64-byte key, 32-byte tag, nonce must be empty
 
@@ -29,7 +29,7 @@ AEGIS is a family of authenticated encryption algorithms built on the AES round 
 | arm64 + AES extension | whole message in one assembly call | whole message in one assembly call | goes through the streaming core, one assembly call per chunk | one assembly call per parallel lane | single-block state update goes through assembly, initialization and finalization run round by round |
 | Other platforms | pure Go scalar | pure Go scalar | pure Go scalar | pure Go scalar | pure Go scalar |
 
-The 128 family already sits at the AESENC throughput ceiling (8 AESENC per 32 bytes ≈ 0.25 cycles per byte), and the 256 family uses 6 AESENC per 16 bytes ≈ 0.375 cycles per byte. The measured baseline of the pure Go scalar path is 0.41–0.65 GB/s. SIV throughput is about 1/3 of AEGIS-256.
+The 128 family already sits at the AESENC throughput ceiling (8 AESENC per 32 bytes ≈ 0.25 cycles per byte), and the 256 family uses 6 AESENC per 16 bytes ≈ 0.375 cycles per byte. With AVX2 + VAES, contiguous AEGIS-128L blocks use 256-bit VAES to pack two AES rounds into one instruction, and X2 / X4 pack two adjacent lanes into one 256-bit register; on AVX-512 VAES machines X4 packs its four lanes into one 512-bit register; AD absorption and AEGISMAC share the same VAES entries. When no lane packing is available, X-series bulk data is processed lane by lane in 16 KiB tiles, so the interleaved lane data in the same cache line is reused by the following lane passes. The measured baseline of the pure Go scalar path is 0.41–0.65 GB/s. SIV throughput is about 1/3 of AEGIS-256.
 
 | Message length | AEGIS-128L | AEGIS-256 | AEGIS-128X4 |
 |---|---|---|---|
@@ -219,6 +219,10 @@ go test ./...              in-package unit tests
 - AEGIS-256-SIV is deterministic encryption: the same key and plaintext produce the same ciphertext. When randomization is needed, generate a fresh random salt for every encryption and pass it as a piece of associated data; the same salt must never be reused across messages
 
 - **AEGIS-256-SIV is not part of RFC 10032; the key must be 64 uniformly random bytes, and the library does not detect weak keys.**
+
+## Changelog
+
+[CHANGELOG](CHANGELOG.md)
 
 
 ## License

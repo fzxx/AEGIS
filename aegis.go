@@ -298,16 +298,19 @@ func (s *State128L) AbsorbAD(ad []byte) {
 	var block [BlockSize128L]byte
 	i := 0
 	// 整块直接从切片吸收，不复制进缓冲
-	if hwAbsorb128L != nil {
-		if full := len(ad) / BlockSize128L * BlockSize128L; full > 0 {
+	if full := len(ad) / BlockSize128L * BlockSize128L; full > 0 {
+		switch {
+		case hwAbsorb128LVaes != nil:
+			hwAbsorb128LVaes(s, ad[:full], full/BlockSize128L)
+			i = full
+		case hwAbsorb128L != nil:
 			hwAbsorb128L(s, ad[:full], 0, BlockSize128L, full/BlockSize128L)
 			i = full
 		}
-	} else {
-		for i+BlockSize128L <= len(ad) {
-			s.AbsorbBlock((*[BlockSize128L]byte)(ad[i : i+BlockSize128L]))
-			i += BlockSize128L
-		}
+	}
+	for i+BlockSize128L <= len(ad) {
+		s.AbsorbBlock((*[BlockSize128L]byte)(ad[i : i+BlockSize128L]))
+		i += BlockSize128L
 	}
 	if len(ad)%BlockSize128L != 0 {
 		clear(block[:])

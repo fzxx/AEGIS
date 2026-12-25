@@ -37,9 +37,30 @@ var (
 	hwCrypt128L func(s *State128L, dst, src []byte, laneOff, step, count, dec int)
 	hwCrypt256  func(s *State256, dst, src []byte, laneOff, step, count, dec int)
 
+	// hwCrypt128LVaes 是 256 位 VAES 的连续块入口：只处理 step 等于块长的情形，
+	// 一次做两路 128 位 AES 轮；不支持时留 nil
+	hwCrypt128LVaes func(s *State128L, dst, src []byte, count, dec int)
+
+	// hwCrypt128XPairVaes / hwCrypt256XPairVaes 是 X 系列两 lane 并进一个 256 位
+	// 寄存器的 VAES 连续块入口：s 指向同一对相邻 lane，count 为块数
+	hwCrypt128XPairVaes func(s *State128L, dst, src []byte, laneOff, step, count, dec int)
+	hwCrypt256XPairVaes func(s *State256, dst, src []byte, laneOff, step, count, dec int)
+
+	// hwCrypt128X4Vaes512 / hwCrypt256X4Vaes512 是 AVX-512 四 lane 并进 512 位
+	// 寄存器的 VAES 入口：s 指向 4 个 lane 的起始，count 为块数
+	hwCrypt128X4Vaes512 func(s *State128L, dst, src []byte, count, dec int)
+	hwCrypt256X4Vaes512 func(s *State256, dst, src []byte, count, dec int)
+
 	// hwAbsorb128L / hwAbsorb256 是只更新状态、不产生输出的整段吸收，参数同 hwCrypt*
 	hwAbsorb128L func(s *State128L, src []byte, laneOff, step, count int)
 	hwAbsorb256  func(s *State256, src []byte, laneOff, step, count int)
+
+	// VAES 吸收入口：128L 单实例只处理连续 32 字节块；X 系列按两 lane / 四 lane 宽度
+	hwAbsorb128LVaes     func(s *State128L, src []byte, count int)
+	hwAbsorb128XPairVaes func(s *State128L, src []byte, laneOff, step, count int)
+	hwAbsorb256XPairVaes func(s *State256, src []byte, laneOff, step, count int)
+	hwAbsorb128X4Vaes512 func(s *State128L, src []byte, count int)
+	hwAbsorb256X4Vaes512 func(s *State256, src []byte, count int)
 
 	// hwAbsorbN128L / hwAbsorbN256 用同一消息块连续更新 count 轮，
 	// 初始化和收尾都是固定轮数的重复更新，一次调用做完整批
@@ -102,8 +123,17 @@ func laneCount256(length, laneOff, step int) int {
 	return (last-laneOff)/step + 1
 }
 
+// xTile 是 X 系列逐 lane 处理的缓存分块大小。块的各 lane 数据按 16 字节交错在同一
+// 缓存行里，逐 lane 走完整段时每条缓存行都要重读 n 遍；按 tile 切成小段后，
+// 一整个 tile 留在 L1 里，后续 lane 直接命中。必须同时是各 step 的整数倍。
+const xTile = 16384
+
 // InlineLimit 是整段解密的上限，超过就边解边写
 const InlineLimit = 1 << 20
+
+// vaesInlineMin 是 128L 从校验过的 XMM 整条消息汇编切到 VAES 流式核心的最小长度：
+// 短消息整条汇编没有接口与分配的固定开销；实测 8 KiB 仍略慢，到 16 KiB 才稳定反超
+const vaesInlineMin = 16 << 10
 
 // StreamBlock 是流式路径单次读写的块大小
 const StreamBlock = 4 << 20
@@ -495,6 +525,10 @@ type mac128L struct{ s State128L }
 func (m *mac128L) absorb(block []byte) { m.s.AbsorbBlock((*[BlockSize128L]byte)(block)) }
 
 func (m *mac128L) absorbBulk(data []byte, blocks int) {
+	if hwAbsorb128LVaes != nil {
+		hwAbsorb128LVaes(&m.s, data, blocks)
+		return
+	}
 	if hwAbsorb128L != nil {
 		hwAbsorb128L(&m.s, data, 0, BlockSize128L, blocks)
 		return
@@ -529,17 +563,7 @@ type mac128X struct{ x aegis128X }
 func (m *mac128X) absorb(block []byte) { absorb128X(m.x.lanes[:m.x.n], block) }
 
 func (m *mac128X) absorbBulk(data []byte, blocks int) {
-	lanes := m.x.lanes[:m.x.n]
-	step := 32 * m.x.n
-	if hwAbsorb128L != nil {
-		for j := range lanes {
-			hwAbsorb128L(&lanes[j], data, j*16, step, blocks)
-		}
-		return
-	}
-	for i := 0; i < blocks; i++ {
-		absorb128X(lanes, data[i*step:])
-	}
+	absorb128XBulk(m.x.lanes[:m.x.n], data, blocks)
 }
 
 func (m *mac128X) finalize(tag []byte, dataLen uint64) { m.x.macFinalize128(tag, dataLen) }
@@ -550,17 +574,7 @@ type mac256X struct{ x aegis256X }
 func (m *mac256X) absorb(block []byte) { absorb256X(m.x.lanes[:m.x.n], block) }
 
 func (m *mac256X) absorbBulk(data []byte, blocks int) {
-	lanes := m.x.lanes[:m.x.n]
-	step := 16 * m.x.n
-	if hwAbsorb256 != nil {
-		for j := range lanes {
-			hwAbsorb256(&lanes[j], data, j*16, step, blocks)
-		}
-		return
-	}
-	for i := 0; i < blocks; i++ {
-		absorb256X(lanes, data[i*step:])
-	}
+	absorb256XBulk(m.x.lanes[:m.x.n], data, blocks)
 }
 
 func (m *mac256X) finalize(tag []byte, dataLen uint64) { m.x.macFinalize256X(tag, dataLen) }
@@ -828,10 +842,15 @@ func (t *stream128L) transform(dst, src []byte) {
 	}
 	// 整块一次交给汇编，状态留在寄存器里
 	full := (len(src) - off) / BlockSize128L * BlockSize128L
-	if cnt := laneCount128(full, 0, BlockSize128L); hwCrypt128L != nil && cnt > 0 {
+	cnt := laneCount128(full, 0, BlockSize128L)
+	switch {
+	case hwCrypt128LVaes != nil && cnt > 0:
+		hwCrypt128LVaes(&t.s, dst[off:off+full], src[off:off+full], cnt, decFlag(t.dec))
+		off += full
+	case hwCrypt128L != nil && cnt > 0:
 		hwCrypt128L(&t.s, dst[off:off+full], src[off:off+full], 0, BlockSize128L, cnt, decFlag(t.dec))
 		off += full
-	} else {
+	default:
 		for off+BlockSize128L <= len(src) {
 			if t.dec {
 				t.s.Dec(dst[off:off+BlockSize128L], src[off:off+BlockSize128L])
@@ -868,9 +887,11 @@ func seal128L(key, nonce []byte, ad, in *Source, out *Sink, tag *[32]byte, tagSi
 		return st
 	}
 	// 内存明文 + 16 字节标签走整条消息汇编，初始化、吸收 AD、加密、收尾一次做完。
-	// 输出余量按 len 判断，按 cap 写会落到调用方声明的切片之外，破坏共享底层数组的其他切片
+	// 输出余量按 len 判断，按 cap 写会落到调用方声明的切片之外，破坏共享底层数组的其他切片。
+	// 有 VAES 且消息够大时这条 XMM 汇编拼不过流式核心的 256 位连续块入口，改走后者
 	if in != nil && in.Data != nil && tagSize == TagSize && out != nil && out.Data != nil &&
-		hwSeal128LTag != nil && len(out.Data) >= len(in.Data) {
+		hwSeal128LTag != nil && len(out.Data) >= len(in.Data) &&
+		(hwCrypt128LVaes == nil || len(in.Data) < vaesInlineMin) {
 		var kb [KeySize128L]byte
 		copy(kb[:], key)
 		var nb [NonceSize128L]byte
@@ -895,9 +916,11 @@ func open128L(key, nonce []byte, ad, in *Source, out *Sink, tag *[32]byte, tagSi
 	if st != OK {
 		return st
 	}
-	// 内存密文配内存目标直接解进目标，省掉中转缓冲，验证失败再清零
+	// 内存密文配内存目标直接解进目标，省掉中转缓冲，验证失败再清零。
+	// 有 VAES 且消息够大时同 seal128L，改走流式核心的 256 位连续块入口
 	if in != nil && in.Data != nil && hwOpen128L != nil && tagSize == TagSize &&
-		out != nil && out.Data != nil && len(out.Data) >= len(in.Data) {
+		out != nil && out.Data != nil && len(out.Data) >= len(in.Data) &&
+		(hwCrypt128LVaes == nil || len(in.Data) < vaesInlineMin) {
 		var kb [KeySize128L]byte
 		copy(kb[:], key)
 		var nb [NonceSize128L]byte
@@ -1131,6 +1154,43 @@ func absorb128X(lanes []State128L, block []byte) {
 	}
 }
 
+// absorb128XBulk 按最宽的可用入口吸收 128X 系列的整块附加认证数据。
+// lanes 的个数就是并行度：X4 有 AVX-512 时四个 lane 并进 512 位寄存器，
+// 否则把相邻两 lane 并进 256 位寄存器，最后才退回逐 lane 的 AES-NI 入口。
+func absorb128XBulk(lanes []State128L, data []byte, blocks int) {
+	if blocks <= 0 {
+		return
+	}
+	n := len(lanes)
+	step := 32 * n
+	switch {
+	case n == 4 && hwAbsorb128X4Vaes512 != nil:
+		hwAbsorb128X4Vaes512(&lanes[0], data, blocks)
+	case n == 2 && hwAbsorb128XPairVaes != nil:
+		hwAbsorb128XPairVaes(&lanes[0], data, 0, step, blocks)
+	case hwAbsorb128XPairVaes != nil:
+		for ti := 0; ti < blocks; ti += xTile / step {
+			b := min(xTile/step, blocks-ti)
+			chunk := data[ti*step : (ti+b)*step]
+			for j := 0; j < n; j += 2 {
+				hwAbsorb128XPairVaes(&lanes[j], chunk, j*16, step, b)
+			}
+		}
+	case hwAbsorb128L != nil:
+		for ti := 0; ti < blocks; ti += xTile / step {
+			b := min(xTile/step, blocks-ti)
+			chunk := data[ti*step : (ti+b)*step]
+			for j := 0; j < n; j++ {
+				hwAbsorb128L(&lanes[j], chunk, j*16, step, b)
+			}
+		}
+	default:
+		for i := 0; i < blocks; i++ {
+			absorb128X(lanes, data[i*step:])
+		}
+	}
+}
+
 // enc128X 就地加密一个 32*n 字节块，用明文更新状态
 func enc128X(lanes []State128L, block []byte) {
 	n := len(lanes)
@@ -1333,15 +1393,10 @@ func (t *stream128X) init(key, nonce, ad []byte) {
 		t.lanes[j].initXInto(nv, k, byte(j), byte(t.n))
 	}
 	step := 32 * t.n
-	// 整块部分逐 lane 一次吸收完，每 lane 一次调用处理整段。
-	// 布局与 absorb128X 一致：lane j 的 m0 在块内 j*16、m1 在 j*16+step/2
-	if hwAbsorb128L != nil {
-		if full := len(ad) / step * step; full > 0 {
-			for j := 0; j < t.n; j++ {
-				hwAbsorb128L(&t.lanes[j], ad[:full], j*16, step, full/step)
-			}
-			ad = ad[full:]
-		}
+	// 整块部分按最宽的硬件入口吸收，布局同 absorb128X
+	if full := len(ad) / step * step; full > 0 {
+		absorb128XBulk(t.lanes[:t.n], ad[:full], full/step)
+		ad = ad[full:]
 	}
 	var block [128]byte
 	for i := 0; i < len(ad); i += step {
@@ -1412,16 +1467,36 @@ func (t *stream128X) transform(dst, src []byte) {
 		absorb128X(t.lanes[:t.n], t.buf[:step])
 		t.pos = 0
 	}
-	// 逐 lane 按 step 步长一次做完整段，每 lane 的 16 字节在块内交错，m1 恒在 step/2
+	// 整块按当前最宽的硬件入口处理：
+	//   X4 有 AVX-512 时四个 lane 并进 512 位寄存器，一条 VAESENC 做四路 128 位 AES 轮；
+	//   其余有 VAES 的情况把两个 lane 并进 256 位寄存器，按 tile 换对；
+	//   都没有就退回逐 lane 的 AES-NI 入口
 	full := (len(src) - off) / step * step
-	if hwCrypt128L != nil && full > 0 {
-		for j := 0; j < t.n; j++ {
-			lo := j * 16
-			cnt := laneCount128(full, lo, step)
-			hwCrypt128L(&t.lanes[j], dst[off:off+full], src[off:off+full], lo, step, cnt, decFlag(t.dec))
+	switch {
+	case full == 0:
+	case t.n == 4 && hwCrypt128X4Vaes512 != nil:
+		hwCrypt128X4Vaes512(&t.lanes[0], dst[off:off+full], src[off:off+full], full/step, decFlag(t.dec))
+		off += full
+	case t.n == 2 && hwCrypt128XPairVaes != nil:
+		hwCrypt128XPairVaes(&t.lanes[0], dst[off:off+full], src[off:off+full], 0, step, full/step, decFlag(t.dec))
+		off += full
+	case hwCrypt128XPairVaes != nil:
+		for ti := off; ti < off+full; ti += xTile {
+			end := min(ti+xTile, off+full)
+			for j := 0; j < t.n; j += 2 {
+				hwCrypt128XPairVaes(&t.lanes[j], dst[ti:end], src[ti:end], j*16, step, (end-ti)/step, decFlag(t.dec))
+			}
 		}
 		off += full
-	} else {
+	case hwCrypt128L != nil:
+		for ti := off; ti < off+full; ti += xTile {
+			end := min(ti+xTile, off+full)
+			for j := 0; j < t.n; j++ {
+				hwCrypt128L(&t.lanes[j], dst[ti:end], src[ti:end], j*16, step, (end-ti)/step, decFlag(t.dec))
+			}
+		}
+		off += full
+	default:
 		// 先拷进目标再就地变换，省掉临时块的中转拷贝
 		for off+step <= len(src) {
 			copy(dst[off:off+step], src[off:off+step])
@@ -1495,6 +1570,41 @@ func newMac128X(key, nonce []byte, tagSize, lanes int) (*macCore, Status) {
 func absorb256X(lanes []State256, block []byte) {
 	for j := 0; j < len(lanes); j++ {
 		lanes[j].update(ReadUint128(block[j*16 : j*16+16]))
+	}
+}
+
+// absorb256XBulk 按最宽的可用入口吸收 256X 系列的整块附加认证数据，选择顺序同 absorb128XBulk。
+func absorb256XBulk(lanes []State256, data []byte, blocks int) {
+	if blocks <= 0 {
+		return
+	}
+	n := len(lanes)
+	step := 16 * n
+	switch {
+	case n == 4 && hwAbsorb256X4Vaes512 != nil:
+		hwAbsorb256X4Vaes512(&lanes[0], data, blocks)
+	case n == 2 && hwAbsorb256XPairVaes != nil:
+		hwAbsorb256XPairVaes(&lanes[0], data, 0, step, blocks)
+	case hwAbsorb256XPairVaes != nil:
+		for ti := 0; ti < blocks; ti += xTile / step {
+			b := min(xTile/step, blocks-ti)
+			chunk := data[ti*step : (ti+b)*step]
+			for j := 0; j < n; j += 2 {
+				hwAbsorb256XPairVaes(&lanes[j], chunk, j*16, step, b)
+			}
+		}
+	case hwAbsorb256 != nil:
+		for ti := 0; ti < blocks; ti += xTile / step {
+			b := min(xTile/step, blocks-ti)
+			chunk := data[ti*step : (ti+b)*step]
+			for j := 0; j < n; j++ {
+				hwAbsorb256(&lanes[j], chunk, j*16, step, b)
+			}
+		}
+	default:
+		for i := 0; i < blocks; i++ {
+			absorb256X(lanes, data[i*step:])
+		}
 	}
 }
 
@@ -1681,14 +1791,10 @@ func (t *stream256X) init(key, nonce, ad []byte) {
 		t.lanes[j].initXInto(key, nonce, byte(j), byte(t.n))
 	}
 	step := 16 * t.n
-	// 整块部分逐 lane 一次吸收完，布局同 absorb256X：lane j 的块在 j*16
-	if hwAbsorb256 != nil {
-		if full := len(ad) / step * step; full > 0 {
-			for j := 0; j < t.n; j++ {
-				hwAbsorb256(&t.lanes[j], ad[:full], j*16, step, full/step)
-			}
-			ad = ad[full:]
-		}
+	// 整块部分按最宽的硬件入口吸收，布局同 absorb256X
+	if full := len(ad) / step * step; full > 0 {
+		absorb256XBulk(t.lanes[:t.n], ad[:full], full/step)
+		ad = ad[full:]
 	}
 	var block [64]byte
 	for i := 0; i < len(ad); i += step {
@@ -1759,16 +1865,33 @@ func (t *stream256X) transform(dst, src []byte) {
 		absorb256X(t.lanes[:t.n], t.buf[:step])
 		t.pos = 0
 	}
-	// 逐 lane 按 step 步长一次做完整段，每 lane 的 16 字节在块内交错
+	// 整块按当前最宽的硬件入口处理，同 stream128X：X4 先看 AVX-512，再退两 lane 的 VAES
 	full := (len(src) - off) / step * step
-	if hwCrypt256 != nil && full > 0 {
-		for j := 0; j < t.n; j++ {
-			lo := j * 16
-			cnt := laneCount256(full, lo, step)
-			hwCrypt256(&t.lanes[j], dst[off:off+full], src[off:off+full], lo, step, cnt, decFlag(t.dec))
+	switch {
+	case full == 0:
+	case t.n == 4 && hwCrypt256X4Vaes512 != nil:
+		hwCrypt256X4Vaes512(&t.lanes[0], dst[off:off+full], src[off:off+full], full/step, decFlag(t.dec))
+		off += full
+	case t.n == 2 && hwCrypt256XPairVaes != nil:
+		hwCrypt256XPairVaes(&t.lanes[0], dst[off:off+full], src[off:off+full], 0, step, full/step, decFlag(t.dec))
+		off += full
+	case hwCrypt256XPairVaes != nil:
+		for ti := off; ti < off+full; ti += xTile {
+			end := min(ti+xTile, off+full)
+			for j := 0; j < t.n; j += 2 {
+				hwCrypt256XPairVaes(&t.lanes[j], dst[ti:end], src[ti:end], j*16, step, (end-ti)/step, decFlag(t.dec))
+			}
 		}
 		off += full
-	} else {
+	case hwCrypt256 != nil:
+		for ti := off; ti < off+full; ti += xTile {
+			end := min(ti+xTile, off+full)
+			for j := 0; j < t.n; j++ {
+				hwCrypt256(&t.lanes[j], dst[ti:end], src[ti:end], j*16, step, (end-ti)/step, decFlag(t.dec))
+			}
+		}
+		off += full
+	default:
 		// 先拷进目标再就地变换，省掉临时块的中转拷贝
 		for off+step <= len(src) {
 			copy(dst[off:off+step], src[off:off+step])

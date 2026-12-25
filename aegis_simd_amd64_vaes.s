@@ -1,0 +1,642 @@
+// VAES（AVX2 + VAES）加速路径，256 位寄存器一次做两路 128 位 AES 轮。
+// 状态按 [s0|s4]、[s1|s5]、[s2|s6]、[s3|s7] 的 256 位对存放：每轮更新需要的
+// 两组轮输入正好落在同一对上下半，更新只需 1 次跨 lane 重排。
+// 内存里的 State 仍是 {Hi, Lo} 布局，载入/写回时换一次字节序和配对。
+// 只有 VAES 的机器才装配这些入口，其余 CPU 继续走 aegis_simd_amd64.s 的 XMM 实现。
+
+//go:build amd64 && gc && !purego
+
+#include "textflag.h"
+
+// 32 字节的 64 位半字反转掩码：VPSHUFB 用，两个 128 位 lane 各一份。
+DATA rev64mask2<>+0(SB)/8, $0x0001020304050607
+DATA rev64mask2<>+8(SB)/8, $0x08090a0b0c0d0e0f
+DATA rev64mask2<>+16(SB)/8, $0x0001020304050607
+DATA rev64mask2<>+24(SB)/8, $0x08090a0b0c0d0e0f
+GLOBL rev64mask2<>(SB), RODATA|NOPTR, $32
+
+// func cpuSupportsVAES() bool
+// CPUID 查 AVX2（leaf7 EBX bit5）与 VAES（leaf7 ECX bit9），
+// 再确认 OS 保存了 YMM 状态：CPUID leaf1 的 OSXSAVE/AVX 位与 XGETBV 的 XCR0 bit1|bit2。
+TEXT ·cpuSupportsVAES(SB), NOSPLIT, $0-1
+	MOVQ	BX, R9
+	MOVL	$0, AX
+	CPUID
+	CMPL	AX, $7
+	JB	noVAES
+	MOVL	$1, AX
+	MOVL	$0, CX
+	CPUID
+	MOVL	CX, AX
+	ANDL	$0x18000000, AX	// bit27 OSXSAVE + bit28 AVX
+	CMPL	AX, $0x18000000
+	JNE	noVAES
+	XORL	CX, CX
+	XGETBV
+	ANDL	$0x6, AX		// XCR0: SSEx bit1 + YMM bit2
+	CMPL	AX, $0x6
+	JNE	noVAES
+	MOVL	$7, AX
+	MOVL	$0, CX
+	CPUID
+	MOVL	BX, AX
+	ANDL	$0x20, AX		// leaf7 EBX bit5: AVX2
+	JZ	noVAES
+	MOVL	CX, AX
+	ANDL	$0x200, AX		// leaf7 ECX bit9: VAES
+	JZ	noVAES
+	MOVQ	R9, BX
+	MOVB	$1, ret+0(FP)
+	RET
+noVAES:
+	MOVQ	R9, BX
+	MOVB	$0, ret+0(FP)
+	RET
+
+// func crypt128LVaesAsm(s *State128L, dst, src []byte, count, dec int)
+// 连续 32 字节块（step=32）的 AEGIS-128L 加解密，语义同 crypt128LAsm 的 step=32 情形。
+// 状态布局 P0=[s0|s4]、P1=[s1|s5]、P2=[s2|s6]、P3=[s3|s7]：
+//   pair1: 状态 swap(P3)=[s7|s3]，轮密钥 P0^M=[s0^m0|s4^m1]  -> [t0|t4] 新 P0
+//   pair2: 状态 P0，轮密钥 P1                              -> [t1|t5] 新 P1
+//   pair3: 状态 P1，轮密钥 P2                              -> [t2|t6] 新 P2
+//   pair4: 状态 P2，轮密钥 P3                              -> [t3|t7] 新 P3
+// 密钥流 Z = swap(P2) ^ P1 ^ (P2 & P3) = [z0|z1]。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·crypt128LVaesAsm(SB), NOSPLIT, $0-72
+	MOVQ  s+0(FP), AX
+	MOVQ  dst_base+8(FP), BX
+	MOVQ  src_base+32(FP), DX
+	MOVQ  count+56(FP), R13
+	MOVQ  dec+64(FP), R9
+	TESTQ R13, R13
+	JNZ   vaes128load
+	RET
+
+vaes128load:
+	VMOVDQU (AX), Y4		// [s0|s1]
+	VMOVDQU 32(AX), Y5		// [s2|s3]
+	VMOVDQU 64(AX), Y6		// [s4|s5]
+	VMOVDQU 96(AX), Y7		// [s6|s7]
+	VPERM2I128 $0x20, Y6, Y4, Y0	// P0 = [s0|s4]
+	VPERM2I128 $0x31, Y6, Y4, Y1	// P1 = [s1|s5]
+	VPERM2I128 $0x20, Y7, Y5, Y2	// P2 = [s2|s6]
+	VPERM2I128 $0x31, Y7, Y5, Y3	// P3 = [s3|s7]
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	TESTQ R9, R9
+	JNZ   vaes128dec
+
+vaes128enc:
+	VPERM2I128 $0x01, Y2, Y2, Y4	// swap(P2) = [s6|s2]
+	VPAND  Y2, Y3, Y5		// P2 & P3 = [s2&s3|s6&s7]
+	VPXOR  Y1, Y4, Y4
+	VPXOR  Y4, Y5, Y4		// Y4 = Z
+	VMOVDQU (DX), Y6		// 明文 M = [m0|m1]
+	VPXOR  Y4, Y6, Y7
+	VMOVDQU Y7, (BX)		// 密文 = M ^ Z
+	VPERM2I128 $0x01, Y3, Y3, Y8	// swap(P3) = [s7|s3]
+	VPXOR  Y0, Y6, Y9		// K = P0 ^ M
+	VAESENC Y3, Y2, Y3		// 新 P3 = round(P2, P3)
+	VAESENC Y2, Y1, Y2		// 新 P2 = round(P1, P2)
+	VAESENC Y1, Y0, Y1		// 新 P1 = round(P0, P1)
+	VAESENC Y9, Y8, Y0		// 新 P0 = round(swap(P3), K)
+	ADDQ  $32, BX
+	ADDQ  $32, DX
+	DECQ  R13
+	JNZ   vaes128enc
+	JMP   vaes128store
+
+vaes128dec:
+	VPERM2I128 $0x01, Y2, Y2, Y4
+	VPAND  Y2, Y3, Y5
+	VPXOR  Y1, Y4, Y4
+	VPXOR  Y4, Y5, Y4		// Z
+	VMOVDQU (DX), Y6		// 密文
+	VPXOR  Y4, Y6, Y7		// 明文
+	VMOVDQU Y7, (BX)
+	VPERM2I128 $0x01, Y3, Y3, Y8	// swap(P3)
+	VPXOR  Y0, Y7, Y9		// K = P0 ^ 明文
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VAESENC Y9, Y8, Y0
+	ADDQ  $32, BX
+	ADDQ  $32, DX
+	DECQ  R13
+	JNZ   vaes128dec
+
+vaes128store:
+	VPERM2I128 $0x20, Y1, Y0, Y4	// [s0|s1]
+	VPERM2I128 $0x20, Y3, Y2, Y5	// [s2|s3]
+	VPERM2I128 $0x31, Y1, Y0, Y6	// [s4|s5]
+	VPERM2I128 $0x31, Y3, Y2, Y7	// [s6|s7]
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+	VMOVDQU Y4, (AX)
+	VMOVDQU Y5, 32(AX)
+	VMOVDQU Y6, 64(AX)
+	VMOVDQU Y7, 96(AX)
+	VZEROUPPER
+	RET
+
+
+// func crypt128XPairVaesAsm(s *State128L, dst, src []byte, laneOff, step, count, dec int)
+// 一对相邻 lane（s[0]、s[1] 在内存里连续）的 AEGIS-128X 连续块加解密。
+// 每个 256 位寄存器 Y_i = [laneA.s_i | laneB.s_i]，8 条 VAESENC 同时更新两个 lane；
+// 第 k 块的 m0 在 src[laneOff+k*step]，m1 在 src[laneOff+k*step+step/2]，
+// 两 lane 的 m0 相邻（各 16 字节）正好是一次 32 字节的 YMM 载入。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·crypt128XPairVaesAsm(SB), NOSPLIT, $0-88
+	MOVQ  s+0(FP), AX
+	MOVQ  dst_base+8(FP), BX
+	MOVQ  src_base+32(FP), DX
+	MOVQ  laneOff+56(FP), DI
+	MOVQ  step+64(FP), R8
+	MOVQ  count+72(FP), R13
+	MOVQ  dec+80(FP), R9
+	TESTQ R13, R13
+	JNZ   vaesx128load
+	RET
+
+vaesx128load:
+	ADDQ  DI, BX
+	ADDQ  DI, DX
+	MOVQ  R8, R10
+	SARQ  $1, R10			// half = step/2
+
+	// Y_i = [laneA.s_i | laneB.s_i]，laneB = AX+128（State128L 占 128 字节）
+	VMOVDQU 0(AX), X8
+	VMOVDQU 128(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y0
+	VMOVDQU 16(AX), X8
+	VMOVDQU 144(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y1
+	VMOVDQU 32(AX), X8
+	VMOVDQU 160(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y2
+	VMOVDQU 48(AX), X8
+	VMOVDQU 176(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y3
+	VMOVDQU 64(AX), X8
+	VMOVDQU 192(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y4
+	VMOVDQU 80(AX), X8
+	VMOVDQU 208(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y5
+	VMOVDQU 96(AX), X8
+	VMOVDQU 224(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y6
+	VMOVDQU 112(AX), X8
+	VMOVDQU 240(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y7
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+	TESTQ R9, R9
+	JNZ   vaesx128dec
+
+vaesx128enc:
+	VPAND  Y2, Y3, Y10
+	VPXOR  Y1, Y10, Y10
+	VPXOR  Y6, Y10, Y10		// Z0 = s6 ^ s1 ^ (s2 & s3)
+	VPAND  Y6, Y7, Y11
+	VPXOR  Y5, Y11, Y11
+	VPXOR  Y2, Y11, Y11		// Z1 = s2 ^ s5 ^ (s6 & s7)
+	VMOVDQU (DX), Y8		// M0 = [m0A|m0B]
+	VMOVDQU (DX)(R10*1), Y9		// M1 = [m1A|m1B]
+	VPXOR  Y10, Y8, Y10
+	VPXOR  Y11, Y9, Y11
+	VMOVDQU Y10, (BX)
+	VMOVDQU Y11, (BX)(R10*1)
+
+	VPXOR  Y0, Y8, Y10		// s0 ^ m0
+	VAESENC Y10, Y7, Y12		// t0 暂存
+	VPXOR  Y4, Y9, Y13		// s4 ^ m1
+	VAESENC Y7, Y6, Y7		// 新 s7
+	VAESENC Y6, Y5, Y6
+	VAESENC Y5, Y4, Y5
+	VAESENC Y13, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y12, Y0
+	ADDQ  R8, BX
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesx128enc
+	JMP   vaesx128store
+
+vaesx128dec:
+	VPAND  Y2, Y3, Y10
+	VPXOR  Y1, Y10, Y10
+	VPXOR  Y6, Y10, Y10
+	VPAND  Y6, Y7, Y11
+	VPXOR  Y5, Y11, Y11
+	VPXOR  Y2, Y11, Y11
+	VMOVDQU (DX), Y8
+	VMOVDQU (DX)(R10*1), Y9
+	VPXOR  Y10, Y8, Y10		// 明文
+	VPXOR  Y11, Y9, Y11
+	VMOVDQU Y10, (BX)
+	VMOVDQU Y11, (BX)(R10*1)
+
+	VPXOR  Y0, Y10, Y10
+	VAESENC Y10, Y7, Y12
+	VPXOR  Y4, Y11, Y13
+	VAESENC Y7, Y6, Y7
+	VAESENC Y6, Y5, Y6
+	VAESENC Y5, Y4, Y5
+	VAESENC Y13, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y12, Y0
+	ADDQ  R8, BX
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesx128dec
+
+vaesx128store:
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+	VMOVDQU X0, 0(AX)
+	VEXTRACTI128 $1, Y0, 128(AX)
+	VMOVDQU X1, 16(AX)
+	VEXTRACTI128 $1, Y1, 144(AX)
+	VMOVDQU X2, 32(AX)
+	VEXTRACTI128 $1, Y2, 160(AX)
+	VMOVDQU X3, 48(AX)
+	VEXTRACTI128 $1, Y3, 176(AX)
+	VMOVDQU X4, 64(AX)
+	VEXTRACTI128 $1, Y4, 192(AX)
+	VMOVDQU X5, 80(AX)
+	VEXTRACTI128 $1, Y5, 208(AX)
+	VMOVDQU X6, 96(AX)
+	VEXTRACTI128 $1, Y6, 224(AX)
+	VMOVDQU X7, 112(AX)
+	VEXTRACTI128 $1, Y7, 240(AX)
+	VZEROUPPER
+	RET
+
+// func crypt256XPairVaesAsm(s *State256, dst, src []byte, laneOff, step, count, dec int)
+// 一对相邻 lane 的 AEGIS-256X 连续块加解密：Y_i = [laneA.s_i | laneB.s_i]（i=0..5），
+// block 布局里 lane 的 16 字节消息相邻，一条 32 字节 YMM 载入就是 [mA|mB]。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·crypt256XPairVaesAsm(SB), NOSPLIT, $0-88
+	MOVQ  s+0(FP), AX
+	MOVQ  dst_base+8(FP), BX
+	MOVQ  src_base+32(FP), DX
+	MOVQ  laneOff+56(FP), DI
+	MOVQ  step+64(FP), R8
+	MOVQ  count+72(FP), R13
+	MOVQ  dec+80(FP), R9
+	TESTQ R13, R13
+	JNZ   vaesx256load
+	RET
+
+vaesx256load:
+	ADDQ  DI, BX
+	ADDQ  DI, DX
+
+	// State256 占 96 字节，laneB = AX+96
+	VMOVDQU 0(AX), X8
+	VMOVDQU 96(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y0
+	VMOVDQU 16(AX), X8
+	VMOVDQU 112(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y1
+	VMOVDQU 32(AX), X8
+	VMOVDQU 128(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y2
+	VMOVDQU 48(AX), X8
+	VMOVDQU 144(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y3
+	VMOVDQU 64(AX), X8
+	VMOVDQU 160(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y4
+	VMOVDQU 80(AX), X8
+	VMOVDQU 176(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y5
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	TESTQ R9, R9
+	JNZ   vaesx256dec
+
+vaesx256enc:
+	VPAND  Y2, Y3, Y6
+	VPXOR  Y1, Y6, Y6
+	VPXOR  Y4, Y6, Y6
+	VPXOR  Y5, Y6, Y6		// z = s5 ^ s4 ^ s1 ^ (s2 & s3)
+	VMOVDQU (DX), Y7		// M = [mA|mB]
+	VPXOR  Y6, Y7, Y8
+	VMOVDQU Y8, (BX)
+
+	VPXOR  Y0, Y7, Y9		// s0 ^ m
+	VAESENC Y9, Y5, Y10		// t0 暂存
+	VAESENC Y5, Y4, Y5
+	VAESENC Y4, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y10, Y0
+	ADDQ  R8, BX
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesx256enc
+	JMP   vaesx256store
+
+vaesx256dec:
+	VPAND  Y2, Y3, Y6
+	VPXOR  Y1, Y6, Y6
+	VPXOR  Y4, Y6, Y6
+	VPXOR  Y5, Y6, Y6
+	VMOVDQU (DX), Y7
+	VPXOR  Y6, Y7, Y8		// 明文
+	VMOVDQU Y8, (BX)
+
+	VPXOR  Y0, Y8, Y9
+	VAESENC Y9, Y5, Y10
+	VAESENC Y5, Y4, Y5
+	VAESENC Y4, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y10, Y0
+	ADDQ  R8, BX
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesx256dec
+
+vaesx256store:
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VMOVDQU X0, 0(AX)
+	VEXTRACTI128 $1, Y0, 96(AX)
+	VMOVDQU X1, 16(AX)
+	VEXTRACTI128 $1, Y1, 112(AX)
+	VMOVDQU X2, 32(AX)
+	VEXTRACTI128 $1, Y2, 128(AX)
+	VMOVDQU X3, 48(AX)
+	VEXTRACTI128 $1, Y3, 144(AX)
+	VMOVDQU X4, 64(AX)
+	VEXTRACTI128 $1, Y4, 160(AX)
+	VMOVDQU X5, 80(AX)
+	VEXTRACTI128 $1, Y5, 176(AX)
+	VZEROUPPER
+	RET
+
+// func absorb128LVaesAsm(s *State128L, src []byte, count int)
+// 连续 32 字节块的 AEGIS-128L 附加认证数据吸收（无输出），语义同 absorb128LAsm 的
+// step=32 情形；状态布局与 crypt128LVaesAsm 相同：P0=[s0|s4] ... P3=[s3|s7]。
+// 每块只需 4 条 VAESENC。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·absorb128LVaesAsm(SB), NOSPLIT, $0-40
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  count+32(FP), R13
+	TESTQ R13, R13
+	JNZ   vaesabs128load
+	RET
+
+vaesabs128load:
+	VMOVDQU (AX), Y4
+	VMOVDQU 32(AX), Y5
+	VMOVDQU 64(AX), Y6
+	VMOVDQU 96(AX), Y7
+	VPERM2I128 $0x20, Y6, Y4, Y0
+	VPERM2I128 $0x31, Y6, Y4, Y1
+	VPERM2I128 $0x20, Y7, Y5, Y2
+	VPERM2I128 $0x31, Y7, Y5, Y3
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+
+vaesabs128loop:
+	VMOVDQU (DX), Y6		// M = [m0|m1]
+	VPERM2I128 $0x01, Y3, Y3, Y8	// swap(P3)
+	VPXOR  Y0, Y6, Y9		// P0 ^ M
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VAESENC Y9, Y8, Y0
+	ADDQ  $32, DX
+	DECQ  R13
+	JNZ   vaesabs128loop
+
+	VPERM2I128 $0x20, Y1, Y0, Y4
+	VPERM2I128 $0x20, Y3, Y2, Y5
+	VPERM2I128 $0x31, Y1, Y0, Y6
+	VPERM2I128 $0x31, Y3, Y2, Y7
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+	VMOVDQU Y4, (AX)
+	VMOVDQU Y5, 32(AX)
+	VMOVDQU Y6, 64(AX)
+	VMOVDQU Y7, 96(AX)
+	VZEROUPPER
+	RET
+
+// func absorb128XPairVaesAsm(s *State128L, src []byte, laneOff, step, count int)
+// 一对相邻 lane 的 AEGIS-128X 附加认证数据吸收，语义同 absorb128LAsm 的逐 lane 版：
+// 状态布局 Y_i = [laneA.s_i | laneB.s_i]，块内 m0 两 lane 相邻（32 字节 YMM 载入）。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·absorb128XPairVaesAsm(SB), NOSPLIT, $0-56
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  laneOff+32(FP), DI
+	MOVQ  step+40(FP), R8
+	MOVQ  count+48(FP), R13
+	TESTQ R13, R13
+	JNZ   vaesabsx128load
+	RET
+
+vaesabsx128load:
+	ADDQ  DI, DX
+	MOVQ  R8, R10
+	SARQ  $1, R10			// half = step/2
+
+	VMOVDQU 0(AX), X8
+	VMOVDQU 128(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y0
+	VMOVDQU 16(AX), X8
+	VMOVDQU 144(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y1
+	VMOVDQU 32(AX), X8
+	VMOVDQU 160(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y2
+	VMOVDQU 48(AX), X8
+	VMOVDQU 176(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y3
+	VMOVDQU 64(AX), X8
+	VMOVDQU 192(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y4
+	VMOVDQU 80(AX), X8
+	VMOVDQU 208(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y5
+	VMOVDQU 96(AX), X8
+	VMOVDQU 224(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y6
+	VMOVDQU 112(AX), X8
+	VMOVDQU 240(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y7
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+
+vaesabsx128loop:
+	VMOVDQU (DX), Y8		// M0
+	VMOVDQU (DX)(R10*1), Y9		// M1
+	VPXOR  Y0, Y8, Y10
+	VAESENC Y10, Y7, Y12
+	VPXOR  Y4, Y9, Y13
+	VAESENC Y7, Y6, Y7
+	VAESENC Y6, Y5, Y6
+	VAESENC Y5, Y4, Y5
+	VAESENC Y13, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y12, Y0
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesabsx128loop
+
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VPSHUFB Y15, Y6, Y6
+	VPSHUFB Y15, Y7, Y7
+	VMOVDQU X0, 0(AX)
+	VEXTRACTI128 $1, Y0, 128(AX)
+	VMOVDQU X1, 16(AX)
+	VEXTRACTI128 $1, Y1, 144(AX)
+	VMOVDQU X2, 32(AX)
+	VEXTRACTI128 $1, Y2, 160(AX)
+	VMOVDQU X3, 48(AX)
+	VEXTRACTI128 $1, Y3, 176(AX)
+	VMOVDQU X4, 64(AX)
+	VEXTRACTI128 $1, Y4, 192(AX)
+	VMOVDQU X5, 80(AX)
+	VEXTRACTI128 $1, Y5, 208(AX)
+	VMOVDQU X6, 96(AX)
+	VEXTRACTI128 $1, Y6, 224(AX)
+	VMOVDQU X7, 112(AX)
+	VEXTRACTI128 $1, Y7, 240(AX)
+	VZEROUPPER
+	RET
+
+// func absorb256XPairVaesAsm(s *State256, src []byte, laneOff, step, count int)
+// 一对相邻 lane 的 AEGIS-256X 附加认证数据吸收，语义同 absorb256Asm 的逐 lane 版。
+// 需要 CPU 支持: AVX2、VAES、SSSE3
+TEXT ·absorb256XPairVaesAsm(SB), NOSPLIT, $0-56
+	MOVQ  s+0(FP), AX
+	MOVQ  src_base+8(FP), DX
+	MOVQ  laneOff+32(FP), DI
+	MOVQ  step+40(FP), R8
+	MOVQ  count+48(FP), R13
+	TESTQ R13, R13
+	JNZ   vaesabsx256load
+	RET
+
+vaesabsx256load:
+	ADDQ  DI, DX
+
+	VMOVDQU 0(AX), X8
+	VMOVDQU 96(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y0
+	VMOVDQU 16(AX), X8
+	VMOVDQU 112(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y1
+	VMOVDQU 32(AX), X8
+	VMOVDQU 128(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y2
+	VMOVDQU 48(AX), X8
+	VMOVDQU 144(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y3
+	VMOVDQU 64(AX), X8
+	VMOVDQU 160(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y4
+	VMOVDQU 80(AX), X8
+	VMOVDQU 176(AX), X9
+	VPERM2I128 $0x20, Y9, Y8, Y5
+	VMOVDQU rev64mask2<>+0(SB), Y15
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+
+vaesabsx256loop:
+	VMOVDQU (DX), Y7		// M = [mA|mB]
+	VPXOR  Y0, Y7, Y9
+	VAESENC Y9, Y5, Y10
+	VAESENC Y5, Y4, Y5
+	VAESENC Y4, Y3, Y4
+	VAESENC Y3, Y2, Y3
+	VAESENC Y2, Y1, Y2
+	VAESENC Y1, Y0, Y1
+	VMOVDQA Y10, Y0
+	ADDQ  R8, DX
+	DECQ  R13
+	JNZ   vaesabsx256loop
+
+	VPSHUFB Y15, Y0, Y0
+	VPSHUFB Y15, Y1, Y1
+	VPSHUFB Y15, Y2, Y2
+	VPSHUFB Y15, Y3, Y3
+	VPSHUFB Y15, Y4, Y4
+	VPSHUFB Y15, Y5, Y5
+	VMOVDQU X0, 0(AX)
+	VEXTRACTI128 $1, Y0, 96(AX)
+	VMOVDQU X1, 16(AX)
+	VEXTRACTI128 $1, Y1, 112(AX)
+	VMOVDQU X2, 32(AX)
+	VEXTRACTI128 $1, Y2, 128(AX)
+	VMOVDQU X3, 48(AX)
+	VEXTRACTI128 $1, Y3, 144(AX)
+	VMOVDQU X4, 64(AX)
+	VEXTRACTI128 $1, Y4, 160(AX)
+	VMOVDQU X5, 80(AX)
+	VEXTRACTI128 $1, Y5, 176(AX)
+	VZEROUPPER
+	RET
